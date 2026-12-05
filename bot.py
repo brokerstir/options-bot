@@ -1,7 +1,6 @@
 # bot.py
 import os
 import time
-import json
 import sqlite3
 import logging
 from datetime import datetime, date, timedelta
@@ -9,7 +8,9 @@ import pytz
 import requests
 import numpy as np
 import pandas as pd
-from openai import OpenAI
+from pydantic import BaseModel, Field
+from google import genai
+from google.genai import types
 from dotenv import load_dotenv
 import config
 
@@ -26,7 +27,20 @@ ET = pytz.timezone("America/New_York")
 
 
 # ==============================================================================
-# 1. LOCAL SQLITE STATE STORE (Caches AI Vetoes & Tracks Entry Credits/Sectors)
+# 1. PYDANTIC SCHEMAS FOR GEMINI STRUCTURED OUTPUTS
+# ==============================================================================
+class NewsVetoDecision(BaseModel):
+    veto: bool = Field(description="True to block the trade due to fundamental shock/earnings; False to allow.")
+    reason: str = Field(description="Concise 1-sentence explanation.")
+
+
+class TradeSanityDecision(BaseModel):
+    approve: bool = Field(description="True if the spread structure and technicals are sound; False to skip.")
+    reason: str = Field(description="Concise 1-sentence risk assessment.")
+
+
+# ==============================================================================
+# 2. LOCAL SQLITE STATE STORE (Caches AI Vetoes & Tracks Entry Credits/Sectors)
 # ==============================================================================
 class StateDB:
     def __init__(self, db_path="bot_state.db"):
@@ -100,7 +114,7 @@ class StateDB:
 
 
 # ==============================================================================
-# 2. TRADIER REST API CLIENT
+# 3. TRADIER REST API CLIENT
 # ==============================================================================
 class TradierClient:
     def __init__(self):
@@ -190,8 +204,8 @@ class TradierClient:
     def place_multileg_order(
         self,
         underlying: str,
-        order_type: str,  # "credit" to open, "debit" to close
-        duration: str,    # "day" or "gtc"
+        order_type: str,
+        duration: str,
         limit_price: float,
         leg0_symbol: str,
         leg0_side: str,
@@ -228,7 +242,7 @@ class TradierClient:
 
 
 # ==============================================================================
-# 3. QUANTITATIVE INDICATORS & AI NEWS VETO
+# 4. QUANTITATIVE INDICATORS & GEMINI AI RISK ANALYST
 # ==============================================================================
 def compute_rsi(closes: pd.Series, period: int = 14) -> float:
     delta = closes.diff()
@@ -248,7 +262,6 @@ def compute_atr(df: pd.DataFrame, period: int = 14) -> float:
 
 
 def compute_iv_rank(df: pd.DataFrame, current_atm_iv: float) -> float:
-    """Approximates 52-week IV Rank by comparing live ATM mid_iv against the 1-year rolling HV range."""
     log_ret = np.log(df["close"] / df["close"].shift(1))
     rolling_hv = log_ret.rolling(20).std() * np.sqrt(252)
     hv_valid = rolling_hv.dropna().tail(252)
@@ -261,80 +274,122 @@ def compute_iv_rank(df: pd.DataFrame, current_atm_iv: float) -> float:
     return float(np.clip(ivr, 0.0, 100.0))
 
 
-class AINewsFilter:
+class GeminiRiskAnalyst:
     def __init__(self, db: StateDB):
         self.db = db
-        self.news_key = os.getenv("NEWS_API_KEY")
-        self.ai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-        self.model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        self.news_key = os.getenv("FREENEWS_API_KEY")
+        self.gemini = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+        self.model = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+        log.info(f"Initialized GeminiRiskAnalyst with model '{self.model}'")
 
     def _fetch_recent_headlines(self, symbol: str) -> list[str]:
         if not self.news_key:
             return []
-        since = (datetime.utcnow() - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        url = "https://newsapi.org/v2/everything"
+        # FreeNewsApi.io requires >= 2-char tokens in `in_title` and `x-api-key` header
+        if len(symbol) < 2:
+            return []
+        url = "https://api.freenewsapi.io/v1/news"
+        headers = {"x-api-key": self.news_key}
         params = {
-            "q": f'"{symbol}" AND (stock OR earnings OR SEC OR CEO OR guidance OR downgrade)',
-            "from": since,
+            "in_title": symbol,
             "language": "en",
-            "sortBy": "publishedAt",
-            "pageSize": 8,
-            "apiKey": self.news_key
+            "country": "us",
+            "limit": 8
         }
         try:
-            r = requests.get(url, params=params, timeout=10)
+            r = requests.get(url, headers=headers, params=params, timeout=10)
             r.raise_for_status()
-            articles = r.json().get("articles", [])
-            return [f"- {a['title']}: {a.get('description') or ''}" for a in articles]
+            payload = r.json()
+            articles = payload.get("data") or payload.get("articles") or []
+            results = []
+            for a in articles[:8]:
+                title = a.get("title", "")
+                desc = a.get("subtitle") or a.get("description") or ""
+                if title:
+                    results.append(f"- {title}: {desc}".strip())
+            return results
         except Exception as e:
-            log.warning(f"NewsAPI fetch failed for {symbol}: {e}")
+            log.warning(f"FreeNewsAPI fetch failed for {symbol}: {e}")
             return []
 
-    def should_veto(self, symbol: str) -> tuple[bool, str]:
+    def should_veto_news(self, symbol: str) -> tuple[bool, str]:
         cached = self.db.get_cached_veto(symbol)
         if cached is not None:
             return cached
 
         headlines = self._fetch_recent_headlines(symbol)
         if not headlines:
-            # Fail-safe: if no breaking headlines are returned, allow technical signal
-            self.db.save_veto(symbol, False, "No adverse headlines found in past 48h.")
-            return False, "No adverse headlines found in past 48h."
+            self.db.save_veto(symbol, False, "No adverse headlines returned in recent feed.")
+            return False, "No adverse headlines returned in recent feed."
 
         prompt = (
-            f"You are a risk-management filter for a mean-reversion options trading bot considering selling "
-            f"a Bull Put Credit Spread on {symbol} after a recent price drop.\n"
-            f"Review these headlines from the past 48 hours:\n" + "\n".join(headlines) + "\n\n"
-            f"VETO (true) ONLY if the drop is driven by a fundamental shock: upcoming/just-released earnings "
-            f"within 48h, guidance cut, CEO/CFO resignation, SEC/DOJ investigation, fraud, product recall, "
-            f"or FDA rejection. ALLOW (false) if the drop is normal market pullback, sector sympathy, or routine noise.\n"
-            f'Respond strictly in JSON: {{"veto": boolean, "reason": "short 1-sentence explanation"}}'
+            f"You are an institutional risk filter for an automated options bot considering selling a "
+            f"Bull Put Credit Spread on {symbol} after an oversold dip.\n"
+            f"Review these recent headlines:\n" + "\n".join(headlines) + "\n\n"
+            f"Set veto=true ONLY if {symbol} faces a fundamental shock or binary event: upcoming or just-released "
+            f"earnings within 48 hours, guidance cut, CEO/CFO resignation, SEC/DOJ investigation, accounting probe, "
+            f"product recall, or FDA rejection. Set veto=false if the drop is normal technical pullback, "
+            f"sector sympathy, or routine market noise."
         )
         try:
-            resp = self.ai_client.chat.completions.create(
+            resp = self.gemini.models.generate_content(
                 model=self.model,
-                response_format={"type": "json_object"},
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.0
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=NewsVetoDecision,
+                ),
             )
-            parsed = json.loads(resp.choices[0].message.content)
-            veto = bool(parsed.get("veto", True))
-            reason = str(parsed.get("reason", "AI veto triggered"))
-            self.db.save_veto(symbol, veto, reason)
-            return veto, reason
+            decision = NewsVetoDecision.model_validate_json(resp.text)
+            self.db.save_veto(symbol, decision.veto, decision.reason)
+            return decision.veto, decision.reason
         except Exception as e:
-            log.error(f"AI Veto call failed for {symbol}: {e}")
-            return True, f"Fail-closed due to AI API error: {e}"
+            log.error(f"Gemini News Veto failed for {symbol}: {e}")
+            return True, f"Fail-closed due to Gemini API error: {e}"
+
+    def review_trade_setup(self, candidate: dict, spot: float, sma_200: float, rsi: float) -> tuple[bool, str]:
+        """Second AI role: holistic sanity check on strike distance, cushion, and risk/reward."""
+        short_strike = float(candidate["short_put"]["strike"])
+        long_strike = float(candidate["long_put"]["strike"])
+        cushion_pct = ((spot - short_strike) / spot) * 100.0
+        max_loss = (config.SPREAD_WIDTH - candidate["mid_credit"]) * 100.0
+        ror = (candidate["mid_credit"] * 100.0) / max_loss
+
+        prompt = (
+            f"Review this proposed 30-45 DTE Bull Put Credit Spread on {candidate['symbol']}:\n"
+            f"- Current Stock Price: ${spot:.2f} (200-day SMA: ${sma_200:.2f})\n"
+            f"- 14-day RSI: {rsi:.1f} | ATM IV Rank: {candidate['ivr']:.1f}\n"
+            f"- Short Put Strike: ${short_strike:.2f} (Delta: {candidate['short_put']['greeks'].get('delta')})\n"
+            f"- Long Put Strike: ${long_strike:.2f} | Expiration: {candidate['expiration']}\n"
+            f"- Downside Cushion to Short Strike: {cushion_pct:.1f}%\n"
+            f"- Est. Credit: ${candidate['mid_credit']:.2f} ($100x) | Max Risk: ${max_loss:.0f} | Return on Risk: {ror:.1%}\n\n"
+            f"Approve (true) if the downside cushion (>=4%), elevated IVR, and return-on-risk (>=33%) represent "
+            f"a sound mean-reversion credit spread. Reject (false) if cushion is too tight or risk/reward is skewed."
+        )
+        try:
+            resp = self.gemini.models.generate_content(
+                model=self.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=TradeSanityDecision,
+                ),
+            )
+            decision = TradeSanityDecision.model_validate_json(resp.text)
+            return decision.approve, decision.reason
+        except Exception as e:
+            log.warning(f"Gemini Trade Review skipped due to error ({e}); proceeding on quant rules.")
+            return True, "Quant rules passed (AI review bypassed on API error)."
 
 
 # ==============================================================================
-# 4. EXECUTION & POSITION MANAGEMENT ENGINE
+# 5. EXECUTION & POSITION MANAGEMENT ENGINE
 # ==============================================================================
 class BullPutBot:
     def __init__(self):
         self.db = StateDB()
         self.tradier = TradierClient()
-        self.ai_filter = AINewsFilter(self.db)
+        self.ai = GeminiRiskAnalyst(self.db)
 
     def check_kill_switch(self) -> bool:
         equity = self.tradier.get_account_equity()
@@ -374,7 +429,6 @@ class BullPutBot:
         if not puts:
             return None
 
-        # Check ATM Implied Volatility Rank
         atm_put = min(puts, key=lambda x: abs(float(x["strike"]) - spot_price))
         atm_iv = float(atm_put["greeks"].get("mid_iv", 0.0))
         ivr = compute_iv_rank(df_hist, atm_iv)
@@ -382,7 +436,6 @@ class BullPutBot:
             log.info(f"{symbol}: Skipping — IV Rank {ivr:.1f} < {config.MIN_IV_RANK}")
             return None
 
-        # Find short put near TARGET_SHORT_DELTA (-0.25)
         short_candidates = []
         for p in puts:
             delta = float(p["greeks"].get("delta", 0.0))
@@ -400,7 +453,6 @@ class BullPutBot:
             return None
         long_put = long_matches[0]
 
-        # Calculate natural spread bid/ask & midpoint credit
         spread_bid = float(short_put["bid"]) - float(long_put["ask"])
         spread_ask = float(short_put["ask"]) - float(long_put["bid"])
         mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
@@ -420,7 +472,6 @@ class BullPutBot:
         }
 
     def walk_and_fill_spread(self, candidate: dict) -> float | None:
-        """Places a multi-leg credit limit order at midpoint and walks down $0.01 every 10s until filled."""
         sym = candidate["symbol"]
         short_sym = candidate["short_put"]["symbol"]
         long_sym = candidate["long_put"]["symbol"]
@@ -469,7 +520,6 @@ class BullPutBot:
             self.tradier.modify_order_price(order_id, "credit", "day", current_price)
 
     def manage_exits(self):
-        """Checks GTC 50% profit orders and enforces 2x stop-loss and 14-DTE time-stop."""
         active = self.db.get_active_spreads()
         if not active:
             return
@@ -479,7 +529,6 @@ class BullPutBot:
             sym = pos["symbol"]
             tp_id = pos["tp_order_id"]
 
-            # 1. Check if GTC 50% take-profit order already filled
             if tp_id:
                 tp_status = self.tradier.get_order_status(tp_id).get("status", "")
                 if tp_status == "filled":
@@ -487,14 +536,12 @@ class BullPutBot:
                     self.db.remove_spread(sym)
                     continue
 
-            # 2. Check current spread mark price for Stop-Loss or 14-DTE Time-Stop
             quotes = self.tradier.get_quotes([pos["short_symbol"], pos["long_symbol"]])
             q_short = quotes.get(pos["short_symbol"], {})
             q_long = quotes.get(pos["long_symbol"], {})
             if not q_short or not q_long:
                 continue
 
-            # Cost to buy back the spread (buy short put at ask, sell long put at bid)
             close_cost = float(q_short.get("ask", 0)) - float(q_long.get("bid", 0))
             stop_trigger = pos["entry_credit"] * config.STOP_LOSS_MULTIPLE
             dte_remaining = (datetime.strptime(pos["expiration"], "%Y-%m-%d").date() - today).days
@@ -547,7 +594,6 @@ class BullPutBot:
             if len(df) < 200:
                 continue
 
-            # Regime Filter: Only buy dips on stocks still in a long-term structural uptrend (> 200-day SMA)
             sma_200 = float(df["close"].rolling(200).mean().iloc[-1])
             if spot < sma_200:
                 continue
@@ -558,22 +604,26 @@ class BullPutBot:
 
             log.info(f"{sym} ({sector}): Oversold signal! Spot=${spot:.2f} (> SMA200 ${sma_200:.2f}), RSI={rsi:.1f}")
 
-            # Select optimal 30-45 DTE Bull Put Spread & check IV Rank
             candidate = self.select_bull_put_spread(sym, spot, df)
             if not candidate:
                 continue
 
-            # AI News Sanity Check (Cached per day)
-            veto, reason = self.ai_filter.should_veto(sym)
+            # Role 1: Gemini Headline & Event Veto
+            veto, news_reason = self.ai.should_veto_news(sym)
             if veto:
-                log.info(f"{sym}: AI VETOED trade — {reason}")
+                log.info(f"{sym}: Gemini NEWS VETO — {news_reason}")
                 continue
 
-            log.info(f"{sym}: AI CLEARED ({reason}) | IVR={candidate['ivr']:.1f} | Attempting fill...")
+            # Role 2: Gemini Spread Structure & Cushion Review
+            approved, review_reason = self.ai.review_trade_setup(candidate, spot, sma_200, rsi)
+            if not approved:
+                log.info(f"{sym}: Gemini SETUP REJECTED — {review_reason}")
+                continue
+
+            log.info(f"{sym}: Gemini CLEARED ({news_reason} | {review_reason}) | Attempting fill...")
             fill_credit = self.walk_and_fill_spread(candidate)
 
             if fill_credit:
-                # Immediately submit GTC 50% Profit-Target closing order
                 tp_debit = round(fill_credit * (1.0 - config.TAKE_PROFIT_PCT), 2)
                 tp_order_id = self.tradier.place_multileg_order(
                     underlying=sym,
@@ -612,7 +662,6 @@ class BullPutBot:
                 now_et = datetime.now(ET)
                 current_t = now_et.time()
 
-                # Skip weekends
                 if now_et.weekday() >= 5:
                     time.sleep(300)
                     continue
