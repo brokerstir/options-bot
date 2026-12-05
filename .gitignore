@@ -1,0 +1,22 @@
+# Secrets & API Keys
+.env
+.env.*
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Logs & Temp Files
+*.log
+repo_tree.txt
