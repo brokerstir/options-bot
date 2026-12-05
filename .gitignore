@@ -19,4 +19,5 @@ env/
 
 # Logs & Temp Files
 *.log
+*.db
 repo_tree.txt
