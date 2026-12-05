@@ -40,13 +40,14 @@ EXIT_END_TIME = time(15, 55)
 
 # 50 High-Liquidity Optionable Stocks Grouped by Sector (Max 1 active trade per sector)
 WATCHLIST_BY_SECTOR = {
-    "Semiconductors": ["NVDA", "AMD", "AVGO", "MU", "QCOM", "INTC", "AMAT", "TSM"],
-    "MegaCap_Tech": ["AAPL", "MSFT", "GOOGL", "META", "ORCL", "CRM", "ADBE", "CSCO"],
-    "Consumer_Discretionary": ["AMZN", "TSLA", "HD", "NKE", "MCD", "SBUX", "LOW", "BKNG"],
-    "Financials": ["JPM", "BAC", "GS", "MS", "WFC", "C", "V", "MA"],
-    "Healthcare": ["UNH", "LLY", "JNJ", "ABBV", "MRK", "PFE", "TMO"],
-    "Energy_Industrials": ["XOM", "CVX", "COP", "CAT", "BA", "GE", "UPS"],
-    "Communication_Media": ["NFLX", "DIS", "CMCSA", "T"]
+    "Semiconductors": ["NVDA", "TSM", "AVGO", "TXN", "AMD", "ADI", "KLAC", "MU"],         # 8
+    "MegaCap_Tech": ["AAPL", "MSFT", "META", "GOOGL", "PLTR", "PANW"],                    # 6
+    "Consumer_Discretionary": ["AMZN", "TSLA", "HD", "MCD", "TJX", "SBUX", "BKNG"],       # 7
+    "Financials": ["JPM", "BRK.B", "V", "MA", "BAC", "GS", "MS"],                         # 7
+    "Healthcare": ["LLY", "JNJ", "ABBV", "UNH", "MRK", "TMO", "AMGN"],                    # 7
+    "Energy": ["XOM", "CVX", "COP", "MPC", "VLO"],                                        # 5
+    "Industrials": ["GE", "CAT", "RTX", "GEV", "DE", "UNP"],                              # 6
+    "Communication_Media": ["NFLX", "DIS", "CMCSA", "VZ"]                                 # 4
 }
 
 TICKER_TO_SECTOR = {

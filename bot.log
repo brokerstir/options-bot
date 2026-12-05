@@ -1,0 +1,4 @@
+2026-12-05 12:03:40,020 [INFO] Initialized TradierClient in SANDBOX mode (https://sandbox.tradier.com/v1)
+2026-12-05 12:03:43,627 [INFO] Initialized GeminiRiskAnalyst with model 'gemini-4-hydrogen'
+2026-12-05 12:03:46,033 [INFO] AFC is enabled with max remote calls: 10.
+2026-12-05 12:03:50,330 [INFO] HTTP Request: POST https://generativelanguage.googleapis.com/v1/models/gemini-4-hydrogen:generateContent "HTTP/1.1 200 OK"
