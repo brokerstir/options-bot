@@ -4,10 +4,10 @@ from datetime import time
 # Account & Risk Guardrails ($5,000 baseline)
 STARTING_CAPITAL = 5000.00
 KILL_SWITCH_EQUITY = 4250.00      # Hard halt if account drops 15%
-MAX_OPEN_POSITIONS = 3            # Max concurrent spreads (~$1,050-$1,125 max total risk)
-MAX_RISK_PER_TRADE = 375.00       # $5.00 wide spread minus >= $1.25 credit = <= $375 risk
+MAX_OPEN_POSITIONS = 3            # Max concurrent spreads (~$1,100-$1,215 max total risk)
+MAX_RISK_PER_TRADE = 405.00       # $5.00 wide spread minus >= $0.95 credit = <= $405 risk
 SPREAD_WIDTH = 5.00               # $5 between short put and long protective put
-MIN_CREDIT_RECEIVED = 1.25        # Minimum $125 credit per $5-wide spread (25% of width)
+MIN_CREDIT_RECEIVED = 0.95        # Minimum $95 credit per $5-wide spread (19% of width)
 
 # Entry Technical & Volatility Thresholds
 RSI_PERIOD = 14
@@ -29,7 +29,7 @@ TIME_STOP_DTE = 14                # Close any remaining position at 14 DTE
 # Execution & Walking Loop
 WALK_INTERVAL_SECONDS = 10
 WALK_STEP_DOLLARS = 0.01
-MAX_SLIPPAGE_FROM_MID = 0.06      # Never concede more than $0.06 below midpoint
+MAX_SLIPPAGE_FROM_MID = 0.15      # Set to 0.15 for Sandbox delayed quotes; tighten to 0.06 in Production
 SCAN_INTERVAL_SECONDS = 180       # Scan watchlist every 3 minutes
 
 # U.S. Eastern Time Windows
@@ -39,11 +39,12 @@ EXIT_START_TIME = time(9, 35)
 EXIT_END_TIME = time(15, 55)
 
 # 50 High-Liquidity Optionable Stocks Grouped by Sector (Max 1 active trade per sector)
+# Replaced BRK.B (dot symbol breaks option chain lookup) and ultra-high-priced BKNG/KLAC (no $5 strikes)
 WATCHLIST_BY_SECTOR = {
-    "Semiconductors": ["NVDA", "TSM", "AVGO", "TXN", "AMD", "ADI", "KLAC", "MU"],         # 8
+    "Semiconductors": ["NVDA", "TSM", "AVGO", "TXN", "AMD", "ADI", "QCOM", "MU"],         # 8
     "MegaCap_Tech": ["AAPL", "MSFT", "META", "GOOGL", "PLTR", "PANW"],                    # 6
-    "Consumer_Discretionary": ["AMZN", "TSLA", "HD", "MCD", "TJX", "SBUX", "BKNG"],       # 7
-    "Financials": ["JPM", "BRK.B", "V", "MA", "BAC", "GS", "MS"],                         # 7
+    "Consumer_Discretionary": ["AMZN", "TSLA", "HD", "MCD", "TJX", "SBUX", "NKE"],        # 7
+    "Financials": ["JPM", "C", "V", "MA", "BAC", "GS", "MS"],                             # 7
     "Healthcare": ["LLY", "JNJ", "ABBV", "UNH", "MRK", "TMO", "AMGN"],                    # 7
     "Energy": ["XOM", "CVX", "COP", "MPC", "VLO"],                                        # 5
     "Industrials": ["GE", "CAT", "RTX", "GEV", "DE", "UNP"],                              # 6

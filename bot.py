@@ -1,5 +1,6 @@
 # bot.py
 import os
+import csv
 import time
 import sqlite3
 import logging
@@ -24,6 +25,14 @@ logging.basicConfig(
 log = logging.getLogger("BullPutBot")
 
 ET = pytz.timezone("America/New_York")
+JOURNAL_FILE = "trade_journal.csv"
+
+
+def safe_float(val, default: float = 0.0) -> float:
+    try:
+        return float(val) if val is not None else default
+    except (ValueError, TypeError):
+        return default
 
 
 # ==============================================================================
@@ -40,12 +49,13 @@ class TradeSanityDecision(BaseModel):
 
 
 # ==============================================================================
-# 2. LOCAL SQLITE STATE STORE (Caches AI Vetoes & Tracks Entry Credits/Sectors)
+# 2. LOCAL SQLITE STATE STORE & CSV JOURNAL
 # ==============================================================================
 class StateDB:
     def __init__(self, db_path="bot_state.db"):
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self._init_tables()
+        self._init_journal()
 
     def _init_tables(self):
         cur = self.conn.cursor()
@@ -68,10 +78,38 @@ class StateDB:
                 quantity INTEGER,
                 entry_credit REAL,
                 tp_order_id TEXT,
-                opened_at TEXT
+                opened_at TEXT,
+                entry_rsi REAL,
+                entry_ivr REAL,
+                ai_notes TEXT
             )
         """)
         self.conn.commit()
+
+    def _init_journal(self):
+        if not os.path.exists(JOURNAL_FILE):
+            with open(JOURNAL_FILE, "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    "timestamp_et", "event", "symbol", "sector", "expiration",
+                    "short_symbol", "long_symbol", "rsi", "ivr",
+                    "entry_credit", "exit_debit", "realized_pnl_dollars", "notes"
+                ])
+
+    def log_journal(
+        self, event: str, symbol: str, sector: str = "", expiration: str = "",
+        short_symbol: str = "", long_symbol: str = "", rsi: float = 0.0,
+        ivr: float = 0.0, entry_credit: float = 0.0, exit_debit: float = 0.0,
+        realized_pnl: float = 0.0, notes: str = ""
+    ):
+        with open(JOURNAL_FILE, "a", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S"),
+                event, symbol, sector, expiration, short_symbol, long_symbol,
+                f"{rsi:.1f}", f"{ivr:.1f}", f"{entry_credit:.2f}",
+                f"{exit_debit:.2f}", f"{realized_pnl:.2f}", notes
+            ])
 
     def get_cached_veto(self, symbol: str):
         today = datetime.now(ET).strftime("%Y-%m-%d")
@@ -102,8 +140,10 @@ class StateDB:
         cur = self.conn.cursor()
         cur.execute("""
             INSERT OR REPLACE INTO active_spreads
-            (symbol, sector, expiration, short_symbol, long_symbol, quantity, entry_credit, tp_order_id, opened_at)
-            VALUES (:symbol, :sector, :expiration, :short_symbol, :long_symbol, :quantity, :entry_credit, :tp_order_id, :opened_at)
+            (symbol, sector, expiration, short_symbol, long_symbol, quantity,
+             entry_credit, tp_order_id, opened_at, entry_rsi, entry_ivr, ai_notes)
+            VALUES (:symbol, :sector, :expiration, :short_symbol, :long_symbol, :quantity,
+                    :entry_credit, :tp_order_id, :opened_at, :entry_rsi, :entry_ivr, :ai_notes)
         """, data)
         self.conn.commit()
 
@@ -158,30 +198,34 @@ class TradierClient:
     def get_account_equity(self) -> float:
         data = self._get(f"/accounts/{self.account_id}/balances")
         balances = data.get("balances", {})
-        return float(balances.get("total_equity", 0.0))
+        return safe_float(balances.get("total_equity"), 0.0)
 
     def get_quotes(self, symbols: list[str]) -> dict:
         data = self._get("/markets/quotes", {"symbols": ",".join(symbols), "greeks": "false"})
-        quotes = data.get("quotes", {}).get("quote", [])
+        quotes_container = data.get("quotes") or {}
+        quotes = quotes_container.get("quote", [])
         if isinstance(quotes, dict):
             quotes = [quotes]
-        return {q["symbol"]: q for q in quotes}
+        return {q["symbol"]: q for q in quotes if isinstance(q, dict) and "symbol" in q}
 
     def get_history(self, symbol: str, days: int = 380) -> pd.DataFrame:
         start = (date.today() - timedelta(days=days)).strftime("%Y-%m-%d")
         data = self._get("/markets/history", {"symbol": symbol, "interval": "daily", "start": start})
-        day_list = data.get("history", {})
-        if not day_list or "day" not in day_list:
+        day_list = data.get("history") or {}
+        if "day" not in day_list:
             return pd.DataFrame()
-        df = pd.DataFrame(day_list["day"])
+        days_data = day_list["day"]
+        if isinstance(days_data, dict):
+            days_data = [days_data]
+        df = pd.DataFrame(days_data)
         for col in ["open", "high", "low", "close", "volume"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
         return df.dropna().reset_index(drop=True)
 
     def get_expirations(self, symbol: str) -> list[str]:
         data = self._get("/markets/options/expirations", {"symbol": symbol, "includeAllRoots": "false"})
-        exp = data.get("expirations", {})
-        if not exp or "expiration" not in exp:
+        exp = data.get("expirations") or {}
+        if "expiration" not in exp:
             return []
         dates = exp["expiration"]
         return [dates] if isinstance(dates, str) else dates
@@ -191,15 +235,15 @@ class TradierClient:
             "/markets/options/chains",
             {"symbol": symbol, "expiration": expiration, "greeks": "true"}
         )
-        options = data.get("options", {})
-        if not options or "option" not in options:
+        options = data.get("options") or {}
+        if "option" not in options:
             return []
         opts = options["option"]
         return [opts] if isinstance(opts, dict) else opts
 
     def get_order_status(self, order_id: str) -> dict:
         data = self._get(f"/accounts/{self.account_id}/orders/{order_id}")
-        return data.get("order", {})
+        return data.get("order") or {}
 
     def place_multileg_order(
         self,
@@ -229,7 +273,7 @@ class TradierClient:
             "tag": tag
         }
         res = self._post(f"/accounts/{self.account_id}/orders", payload)
-        return str(res.get("order", {}).get("id", ""))
+        return str((res.get("order") or {}).get("id", ""))
 
     def modify_order_price(self, order_id: str, order_type: str, duration: str, new_price: float):
         self._put(
@@ -282,12 +326,13 @@ class GeminiRiskAnalyst:
         self.model = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
         log.info(f"Initialized GeminiRiskAnalyst with model '{self.model}'")
 
-    def _fetch_recent_headlines(self, symbol: str) -> list[str]:
+    def _fetch_recent_headlines(self, symbol: str) -> tuple[bool, list[str], str]:
+        """Returns (fetch_succeeded, headlines, status_note) so rate limits never fail open."""
         if not self.news_key:
-            return []
-        # FreeNewsApi.io requires >= 2-char tokens in `in_title` and `x-api-key` header
+            return False, [], "FREENEWS_API_KEY missing in .env"
         if len(symbol) < 2:
-            return []
+            return True, [], "Single-letter ticker skipped in FreeNewsAPI"
+
         url = "https://api.freenewsapi.io/v1/news"
         headers = {"x-api-key": self.news_key}
         params = {
@@ -298,7 +343,23 @@ class GeminiRiskAnalyst:
         }
         try:
             r = requests.get(url, headers=headers, params=params, timeout=10)
-            r.raise_for_status()
+            rem_min = r.headers.get("X-RateLimit-Remaining-Minute", "?")
+            rem_mo = r.headers.get("X-RateLimit-Remaining-Month", "?")
+
+            if r.status_code == 429:
+                msg = f"FREENEWS RATE LIMIT HIT (429) for {symbol} | MinRem={rem_min}, MonthRem={rem_mo}"
+                log.error(msg)
+                return False, [], msg
+
+            if r.status_code >= 400:
+                msg = f"FreeNewsAPI HTTP {r.status_code} for {symbol}: {r.text[:160]}"
+                log.error(msg)
+                return False, [], msg
+
+            log.info(f"FreeNewsAPI quota check ({symbol}): {rem_min}/min remaining, {rem_mo}/month remaining")
+            if rem_mo != "?" and int(rem_mo) <= 25:
+                log.warning(f"LOW FREENEWS MONTHLY QUOTA WARNING: Only {rem_mo} requests left this month!")
+
             payload = r.json()
             articles = payload.get("data") or payload.get("articles") or []
             results = []
@@ -307,17 +368,22 @@ class GeminiRiskAnalyst:
                 desc = a.get("subtitle") or a.get("description") or ""
                 if title:
                     results.append(f"- {title}: {desc}".strip())
-            return results
+            return True, results, "OK"
         except Exception as e:
-            log.warning(f"FreeNewsAPI fetch failed for {symbol}: {e}")
-            return []
+            msg = f"FreeNewsAPI connection error for {symbol}: {e}"
+            log.error(msg)
+            return False, [], msg
 
     def should_veto_news(self, symbol: str) -> tuple[bool, str]:
         cached = self.db.get_cached_veto(symbol)
         if cached is not None:
             return cached
 
-        headlines = self._fetch_recent_headlines(symbol)
+        ok, headlines, status_note = self._fetch_recent_headlines(symbol)
+        if not ok:
+            # FAIL-CLOSED: Do NOT cache API/rate-limit errors for the whole day; block this attempt safely
+            return True, f"Fail-closed: {status_note}"
+
         if not headlines:
             self.db.save_veto(symbol, False, "No adverse headlines returned in recent feed.")
             return False, "No adverse headlines returned in recent feed."
@@ -344,13 +410,12 @@ class GeminiRiskAnalyst:
             self.db.save_veto(symbol, decision.veto, decision.reason)
             return decision.veto, decision.reason
         except Exception as e:
-            log.error(f"Gemini News Veto failed for {symbol}: {e}")
+            log.error(f"Gemini News Veto API error for {symbol}: {e}")
             return True, f"Fail-closed due to Gemini API error: {e}"
 
     def review_trade_setup(self, candidate: dict, spot: float, sma_200: float, rsi: float) -> tuple[bool, str]:
-        """Second AI role: holistic sanity check on strike distance, cushion, and risk/reward."""
-        short_strike = float(candidate["short_put"]["strike"])
-        long_strike = float(candidate["long_put"]["strike"])
+        short_strike = safe_float(candidate["short_put"]["strike"])
+        long_strike = safe_float(candidate["long_put"]["strike"])
         cushion_pct = ((spot - short_strike) / spot) * 100.0
         max_loss = (config.SPREAD_WIDTH - candidate["mid_credit"]) * 100.0
         ror = (candidate["mid_credit"] * 100.0) / max_loss
@@ -390,6 +455,7 @@ class BullPutBot:
         self.db = StateDB()
         self.tradier = TradierClient()
         self.ai = GeminiRiskAnalyst(self.db)
+        self.scan_count = 0
 
     def check_kill_switch(self) -> bool:
         equity = self.tradier.get_account_equity()
@@ -406,7 +472,7 @@ class BullPutBot:
             if df.empty or not q:
                 continue
             atr = compute_atr(df, 14)
-            intraday_move = abs(float(q.get("last", 0)) - float(q.get("prevclose", 0)))
+            intraday_move = abs(safe_float(q.get("last")) - safe_float(q.get("prevclose")))
             if atr > 0 and intraday_move > (config.MARKET_ATR_MULTIPLIER * atr):
                 log.warning(f"Market circuit breaker tripped: {idx} moved ${intraday_move:.2f} (> 1.5x ATR ${atr:.2f})")
                 return True
@@ -429,8 +495,8 @@ class BullPutBot:
         if not puts:
             return None
 
-        atm_put = min(puts, key=lambda x: abs(float(x["strike"]) - spot_price))
-        atm_iv = float(atm_put["greeks"].get("mid_iv", 0.0))
+        atm_put = min(puts, key=lambda x: abs(safe_float(x["strike"]) - spot_price))
+        atm_iv = safe_float(atm_put["greeks"].get("mid_iv"), 0.0)
         ivr = compute_iv_rank(df_hist, atm_iv)
         if ivr < config.MIN_IV_RANK:
             log.info(f"{symbol}: Skipping — IV Rank {ivr:.1f} < {config.MIN_IV_RANK}")
@@ -438,23 +504,23 @@ class BullPutBot:
 
         short_candidates = []
         for p in puts:
-            delta = float(p["greeks"].get("delta", 0.0))
+            delta = safe_float(p["greeks"].get("delta"), 0.0)
             if abs(delta - config.TARGET_SHORT_DELTA) <= config.DELTA_TOLERANCE:
                 short_candidates.append((abs(delta - config.TARGET_SHORT_DELTA), p))
         if not short_candidates:
             return None
 
         short_put = sorted(short_candidates, key=lambda x: x[0])[0][1]
-        short_strike = float(short_put["strike"])
+        short_strike = safe_float(short_put["strike"])
         target_long_strike = short_strike - config.SPREAD_WIDTH
 
-        long_matches = [p for p in puts if abs(float(p["strike"]) - target_long_strike) < 0.01]
+        long_matches = [p for p in puts if abs(safe_float(p["strike"]) - target_long_strike) < 0.01]
         if not long_matches:
             return None
         long_put = long_matches[0]
 
-        spread_bid = float(short_put["bid"]) - float(long_put["ask"])
-        spread_ask = float(short_put["ask"]) - float(long_put["bid"])
+        spread_bid = safe_float(short_put.get("bid")) - safe_float(long_put.get("ask"))
+        spread_ask = safe_float(short_put.get("ask")) - safe_float(long_put.get("bid"))
         mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
         max_loss = (config.SPREAD_WIDTH - mid_credit) * 100.0
 
@@ -501,7 +567,7 @@ class BullPutBot:
             status = status_obj.get("status", "")
 
             if status == "filled":
-                avg_fill = float(status_obj.get("avg_fill_price", current_price))
+                avg_fill = safe_float(status_obj.get("avg_fill_price"), current_price)
                 log.info(f"{sym}: FILLED order {order_id} @ ${avg_fill:.2f} credit!")
                 return avg_fill
 
@@ -530,9 +596,17 @@ class BullPutBot:
             tp_id = pos["tp_order_id"]
 
             if tp_id:
-                tp_status = self.tradier.get_order_status(tp_id).get("status", "")
-                if tp_status == "filled":
-                    log.info(f"{sym}: 50% Take-Profit GTC order {tp_id} FILLED! Removing active position.")
+                tp_status_obj = self.tradier.get_order_status(tp_id)
+                if tp_status_obj.get("status") == "filled":
+                    exit_debit = safe_float(tp_status_obj.get("avg_fill_price"), pos["entry_credit"] * 0.5)
+                    pnl = (pos["entry_credit"] - exit_debit) * 100.0 * pos["quantity"]
+                    log.info(f"{sym}: 50% Take-Profit GTC order {tp_id} FILLED! Realized P&L: +${pnl:.2f}")
+                    self.db.log_journal(
+                        "TAKE_PROFIT", sym, pos["sector"], pos["expiration"],
+                        pos["short_symbol"], pos["long_symbol"], pos.get("entry_rsi", 0),
+                        pos.get("entry_ivr", 0), pos["entry_credit"], exit_debit, pnl,
+                        f"GTC order {tp_id} filled"
+                    )
                     self.db.remove_spread(sym)
                     continue
 
@@ -542,21 +616,23 @@ class BullPutBot:
             if not q_short or not q_long:
                 continue
 
-            close_cost = float(q_short.get("ask", 0)) - float(q_long.get("bid", 0))
+            close_cost = safe_float(q_short.get("ask")) - safe_float(q_long.get("bid"))
             stop_trigger = pos["entry_credit"] * config.STOP_LOSS_MULTIPLE
             dte_remaining = (datetime.strptime(pos["expiration"], "%Y-%m-%d").date() - today).days
 
             if close_cost >= stop_trigger or dte_remaining <= config.TIME_STOP_DTE:
-                reason = f"STOP-LOSS (${close_cost:.2f} >= ${stop_trigger:.2f})" if close_cost >= stop_trigger else f"TIME-STOP ({dte_remaining} DTE)"
+                event_type = "STOP_LOSS" if close_cost >= stop_trigger else "TIME_STOP"
+                reason = f"{event_type} (mark=${close_cost:.2f}, stop=${stop_trigger:.2f}, DTE={dte_remaining})"
                 log.warning(f"{sym}: Triggering {reason}. Canceling GTC TP {tp_id} and closing spread...")
                 if tp_id:
                     self.tradier.cancel_order(tp_id)
                     time.sleep(1)
+                limit_exit = round(close_cost + 0.05, 2)
                 self.tradier.place_multileg_order(
                     underlying=sym,
                     order_type="debit",
                     duration="day",
-                    limit_price=round(close_cost + 0.05, 2),
+                    limit_price=limit_exit,
                     leg0_symbol=pos["short_symbol"],
                     leg0_side="buy_to_close",
                     leg1_symbol=pos["long_symbol"],
@@ -564,9 +640,16 @@ class BullPutBot:
                     quantity=pos["quantity"],
                     tag="risk_exit"
                 )
+                est_pnl = (pos["entry_credit"] - close_cost) * 100.0 * pos["quantity"]
+                self.db.log_journal(
+                    event_type, sym, pos["sector"], pos["expiration"],
+                    pos["short_symbol"], pos["long_symbol"], pos.get("entry_rsi", 0),
+                    pos.get("entry_ivr", 0), pos["entry_credit"], close_cost, est_pnl, reason
+                )
                 self.db.remove_spread(sym)
 
     def scan_for_entries(self):
+        self.scan_count += 1
         active = self.db.get_active_spreads()
         if len(active) >= config.MAX_OPEN_POSITIONS:
             return
@@ -577,6 +660,7 @@ class BullPutBot:
         active_symbols = {p["symbol"] for p in active}
         active_sectors = {p["sector"] for p in active}
         quotes = self.tradier.get_quotes(config.ALL_TICKERS)
+        lowest_rsi_list = []
 
         for sym in config.ALL_TICKERS:
             if len(self.db.get_active_spreads()) >= config.MAX_OPEN_POSITIONS:
@@ -586,7 +670,7 @@ class BullPutBot:
                 continue
 
             q = quotes.get(sym, {})
-            spot = float(q.get("last", 0.0))
+            spot = safe_float(q.get("last"), 0.0)
             if spot <= 0:
                 continue
 
@@ -595,11 +679,10 @@ class BullPutBot:
                 continue
 
             sma_200 = float(df["close"].rolling(200).mean().iloc[-1])
-            if spot < sma_200:
-                continue
-
             rsi = compute_rsi(df["close"], config.RSI_PERIOD)
-            if rsi > config.RSI_OVERSOLD_THRESHOLD:
+            lowest_rsi_list.append((rsi, sym, spot, sma_200))
+
+            if spot < sma_200 or rsi > config.RSI_OVERSOLD_THRESHOLD:
                 continue
 
             log.info(f"{sym} ({sector}): Oversold signal! Spot=${spot:.2f} (> SMA200 ${sma_200:.2f}), RSI={rsi:.1f}")
@@ -608,19 +691,26 @@ class BullPutBot:
             if not candidate:
                 continue
 
-            # Role 1: Gemini Headline & Event Veto
             veto, news_reason = self.ai.should_veto_news(sym)
             if veto:
                 log.info(f"{sym}: Gemini NEWS VETO — {news_reason}")
+                self.db.log_journal(
+                    "VETO_NEWS", sym, sector, candidate["expiration"],
+                    rsi=rsi, ivr=candidate["ivr"], notes=news_reason
+                )
                 continue
 
-            # Role 2: Gemini Spread Structure & Cushion Review
             approved, review_reason = self.ai.review_trade_setup(candidate, spot, sma_200, rsi)
             if not approved:
                 log.info(f"{sym}: Gemini SETUP REJECTED — {review_reason}")
+                self.db.log_journal(
+                    "VETO_SETUP", sym, sector, candidate["expiration"],
+                    rsi=rsi, ivr=candidate["ivr"], notes=review_reason
+                )
                 continue
 
-            log.info(f"{sym}: Gemini CLEARED ({news_reason} | {review_reason}) | Attempting fill...")
+            ai_summary = f"News: {news_reason} | Setup: {review_reason}"
+            log.info(f"{sym}: Gemini CLEARED ({ai_summary}) | Attempting fill...")
             fill_credit = self.walk_and_fill_spread(candidate)
 
             if fill_credit:
@@ -646,11 +736,25 @@ class BullPutBot:
                     "quantity": 1,
                     "entry_credit": fill_credit,
                     "tp_order_id": tp_order_id,
-                    "opened_at": datetime.now(ET).isoformat()
+                    "opened_at": datetime.now(ET).isoformat(),
+                    "entry_rsi": rsi,
+                    "entry_ivr": candidate["ivr"],
+                    "ai_notes": ai_summary
                 })
+                self.db.log_journal(
+                    "OPEN", sym, sector, candidate["expiration"],
+                    candidate["short_put"]["symbol"], candidate["long_put"]["symbol"],
+                    rsi, candidate["ivr"], fill_credit, 0.0, 0.0, ai_summary
+                )
                 active_symbols.add(sym)
                 active_sectors.add(sector)
                 log.info(f"{sym}: GTC 50% Take-Profit placed (Order {tp_order_id}) @ ${tp_debit:.2f} debit.")
+
+        # Every 5 scans (~15 mins), log top 5 most oversold tickers so you know the scanner is healthy
+        if self.scan_count % 5 == 1 and lowest_rsi_list:
+            top5 = sorted(lowest_rsi_list)[:5]
+            summary = ", ".join([f"{s} (RSI {r:.1f}, ${p:.2f}/SMA200 ${m:.2f})" for r, s, p, m in top5])
+            log.info(f"Heartbeat Watchlist Top-5 Lowest RSI: {summary}")
 
     def run(self):
         log.info("Starting BullPutBot loop...")

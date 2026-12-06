@@ -21,3 +21,4 @@ env/
 *.log
 *.db
 repo_tree.txt
+*.csv
