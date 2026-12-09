@@ -1,6 +1,7 @@
 # bot.py
 import os
 import csv
+import math
 import time
 import sqlite3
 import logging
@@ -33,6 +34,42 @@ def safe_float(val, default: float = 0.0) -> float:
         return float(val) if val is not None else default
     except (ValueError, TypeError):
         return default
+
+
+def today_et() -> date:
+    """Current trading date in U.S. Eastern Time (EC2 system clock runs in UTC)."""
+    return datetime.now(ET).date()
+
+
+def tick_size(symbol: str) -> float:
+    return 0.05 if symbol in config.NICKEL_TICK_SYMBOLS else 0.01
+
+
+def walk_step(symbol: str) -> float:
+    return max(config.WALK_STEP_DOLLARS, tick_size(symbol))
+
+
+def round_to_tick(price: float, symbol: str, direction: str = "nearest") -> float:
+    """Round a limit price to the option tick for `symbol` ($0.05 nickel names, else $0.01).
+
+    direction: "nearest" (default), "up", or "down".
+    """
+    tick = tick_size(symbol)
+    units = price / tick
+    if direction == "up":
+        units = math.ceil(units - 1e-9)
+    elif direction == "down":
+        units = math.floor(units + 1e-9)
+    else:
+        units = round(units)
+    return round(units * tick, 2)
+
+
+def parse_occ_strike(option_symbol: str) -> float | None:
+    """Extract strike price from standard OCC 8-digit strike suffix (e.g. ...P00045000 -> 45.00)."""
+    if option_symbol and len(option_symbol) >= 9 and option_symbol[-8:].isdigit():
+        return round(int(option_symbol[-8:]) / 1000.0, 2)
+    return None
 
 
 # ==============================================================================
@@ -68,6 +105,27 @@ class StateDB:
                 PRIMARY KEY (trade_date, symbol)
             )
         """)
+        cur.execute("PRAGMA table_info(setup_rejections)")
+        sr_cols = {row[1] for row in cur.fetchall()}
+        if sr_cols and "short_strike" not in sr_cols:
+            cur.execute("DROP TABLE setup_rejections")
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS setup_rejections (
+                trade_date TEXT,
+                symbol TEXT,
+                short_strike REAL,
+                reason TEXT,
+                PRIMARY KEY (trade_date, symbol, short_strike)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot_flags (
+                key TEXT PRIMARY KEY,
+                value TEXT,
+                updated_at TEXT
+            )
+        """)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS active_spreads (
                 symbol TEXT PRIMARY KEY,
@@ -75,6 +133,7 @@ class StateDB:
                 expiration TEXT,
                 short_symbol TEXT,
                 long_symbol TEXT,
+                spread_width REAL,
                 quantity INTEGER,
                 entry_credit REAL,
                 tp_order_id TEXT,
@@ -84,6 +143,10 @@ class StateDB:
                 ai_notes TEXT
             )
         """)
+        cur.execute("PRAGMA table_info(active_spreads)")
+        as_cols = {row[1] for row in cur.fetchall()}
+        if "spread_width" not in as_cols:
+            cur.execute("ALTER TABLE active_spreads ADD COLUMN spread_width REAL")
         self.conn.commit()
 
     def _init_journal(self):
@@ -130,6 +193,46 @@ class StateDB:
         )
         self.conn.commit()
 
+    def get_cached_setup_rejection(self, symbol: str, short_strike: float):
+        today = datetime.now(ET).strftime("%Y-%m-%d")
+        strike_key = round(float(short_strike), 2)
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT reason FROM setup_rejections WHERE trade_date=? AND symbol=? AND short_strike=?",
+            (today, symbol, strike_key)
+        )
+        row = cur.fetchone()
+        return row[0] if row else None
+
+    def save_setup_rejection(self, symbol: str, short_strike: float, reason: str):
+        today = datetime.now(ET).strftime("%Y-%m-%d")
+        strike_key = round(float(short_strike), 2)
+        cur = self.conn.cursor()
+        cur.execute(
+            "INSERT OR REPLACE INTO setup_rejections (trade_date, symbol, short_strike, reason) VALUES (?, ?, ?, ?)",
+            (today, symbol, strike_key, reason)
+        )
+        self.conn.commit()
+
+    def is_halted(self) -> bool:
+        cur = self.conn.cursor()
+        cur.execute("SELECT value FROM bot_flags WHERE key='halted'")
+        row = cur.fetchone()
+        return bool(row and row[0] == "1")
+
+    def set_halted(self, halted: bool = True):
+        cur = self.conn.cursor()
+        cur.execute(
+            "INSERT OR REPLACE INTO bot_flags VALUES ('halted', ?, ?)",
+            ("1" if halted else "0", datetime.now(ET).isoformat())
+        )
+        self.conn.commit()
+
+    def update_tp_order(self, symbol: str, tp_order_id: str):
+        cur = self.conn.cursor()
+        cur.execute("UPDATE active_spreads SET tp_order_id=? WHERE symbol=?", (tp_order_id, symbol))
+        self.conn.commit()
+
     def get_active_spreads(self) -> list[dict]:
         cur = self.conn.cursor()
         cur.execute("SELECT * FROM active_spreads")
@@ -140,9 +243,9 @@ class StateDB:
         cur = self.conn.cursor()
         cur.execute("""
             INSERT OR REPLACE INTO active_spreads
-            (symbol, sector, expiration, short_symbol, long_symbol, quantity,
+            (symbol, sector, expiration, short_symbol, long_symbol, spread_width, quantity,
              entry_credit, tp_order_id, opened_at, entry_rsi, entry_ivr, ai_notes)
-            VALUES (:symbol, :sector, :expiration, :short_symbol, :long_symbol, :quantity,
+            VALUES (:symbol, :sector, :expiration, :short_symbol, :long_symbol, :spread_width, :quantity,
                     :entry_credit, :tp_order_id, :opened_at, :entry_rsi, :entry_ivr, :ai_notes)
         """, data)
         self.conn.commit()
@@ -209,7 +312,7 @@ class TradierClient:
         return {q["symbol"]: q for q in quotes if isinstance(q, dict) and "symbol" in q}
 
     def get_history(self, symbol: str, days: int = 380) -> pd.DataFrame:
-        start = (date.today() - timedelta(days=days)).strftime("%Y-%m-%d")
+        start = (today_et() - timedelta(days=days)).strftime("%Y-%m-%d")
         data = self._get("/markets/history", {"symbol": symbol, "interval": "daily", "start": start})
         day_list = data.get("history") or {}
         if "day" not in day_list:
@@ -330,13 +433,11 @@ class GeminiRiskAnalyst:
         """Returns (fetch_succeeded, headlines, status_note) so rate limits never fail open."""
         if not self.news_key:
             return False, [], "FREENEWS_API_KEY missing in .env"
-        if len(symbol) < 2:
-            return True, [], "Single-letter ticker skipped in FreeNewsAPI"
 
         url = "https://api.freenewsapi.io/v1/news"
         headers = {"x-api-key": self.news_key}
         params = {
-            "in_title": symbol,
+            "in_title": config.TICKER_NEWS_QUERY.get(symbol, symbol),
             "language": "en",
             "country": "us",
             "limit": 8
@@ -415,20 +516,25 @@ class GeminiRiskAnalyst:
 
     def review_trade_setup(self, candidate: dict, spot: float, sma_200: float, rsi: float) -> tuple[bool, str]:
         short_strike = safe_float(candidate["short_put"]["strike"])
+        cached_reason = self.db.get_cached_setup_rejection(candidate["symbol"], short_strike)
+        if cached_reason is not None:
+            return False, f"(cached) {cached_reason}"
+
         long_strike = safe_float(candidate["long_put"]["strike"])
+        actual_width = safe_float(candidate.get("spread_width"), round(short_strike - long_strike, 2))
         cushion_pct = ((spot - short_strike) / spot) * 100.0
-        max_loss = (config.SPREAD_WIDTH - candidate["mid_credit"]) * 100.0
-        ror = (candidate["mid_credit"] * 100.0) / max_loss
+        max_loss = (actual_width - candidate["mid_credit"]) * 100.0
+        ror = (candidate["mid_credit"] * 100.0) / max_loss if max_loss > 0 else 0.0
 
         prompt = (
             f"Review this proposed 30-45 DTE Bull Put Credit Spread on {candidate['symbol']}:\n"
             f"- Current Stock Price: ${spot:.2f} (200-day SMA: ${sma_200:.2f})\n"
             f"- 14-day RSI: {rsi:.1f} | ATM IV Rank: {candidate['ivr']:.1f}\n"
             f"- Short Put Strike: ${short_strike:.2f} (Delta: {candidate['short_put']['greeks'].get('delta')})\n"
-            f"- Long Put Strike: ${long_strike:.2f} | Expiration: {candidate['expiration']}\n"
+            f"- Long Put Strike: ${long_strike:.2f} (Spread Width: ${actual_width:.2f}) | Expiration: {candidate['expiration']}\n"
             f"- Downside Cushion to Short Strike: {cushion_pct:.1f}%\n"
             f"- Est. Credit: ${candidate['mid_credit']:.2f} ($100x) | Max Risk: ${max_loss:.0f} | Return on Risk: {ror:.1%}\n\n"
-            f"Approve (true) if the downside cushion (>=4%), elevated IVR, and return-on-risk (>=33%) represent "
+            f"Approve (true) if the downside cushion (>=4%), elevated IVR, and return-on-risk (>=19%) represent "
             f"a sound mean-reversion credit spread. Reject (false) if cushion is too tight or risk/reward is skewed."
         )
         try:
@@ -441,6 +547,8 @@ class GeminiRiskAnalyst:
                 ),
             )
             decision = TradeSanityDecision.model_validate_json(resp.text)
+            if not decision.approve:
+                self.db.save_setup_rejection(candidate["symbol"], short_strike, decision.reason)
             return decision.approve, decision.reason
         except Exception as e:
             log.warning(f"Gemini Trade Review skipped due to error ({e}); proceeding on quant rules.")
@@ -451,24 +559,55 @@ class GeminiRiskAnalyst:
 # 5. EXECUTION & POSITION MANAGEMENT ENGINE
 # ==============================================================================
 class BullPutBot:
+    TERMINAL_FAIL_STATUSES = ("canceled", "rejected", "expired")
+
     def __init__(self):
         self.db = StateDB()
         self.tradier = TradierClient()
         self.ai = GeminiRiskAnalyst(self.db)
         self.scan_count = 0
+        self.history_cache: dict[tuple[str, str], pd.DataFrame] = {}
+        if self.db.is_halted():
+            log.critical("Bot started with persistent HALTED flag set: new entries disabled, exits still managed.")
 
+    # --------------------------------------------------------------------------
+    # Risk guardrails
+    # --------------------------------------------------------------------------
     def check_kill_switch(self) -> bool:
+        """Returns True if new entries must be blocked. Never stops the process (avoids systemd restart loops)."""
+        if self.db.is_halted():
+            return True
         equity = self.tradier.get_account_equity()
         if equity > 0 and equity < config.KILL_SWITCH_EQUITY:
-            log.critical(f"KILL SWITCH TRIGGERED: Equity ${equity:.2f} < ${config.KILL_SWITCH_EQUITY:.2f}. Halting bot.")
+            self.db.set_halted(True)
+            log.critical(
+                f"KILL SWITCH TRIGGERED: Equity ${equity:.2f} < ${config.KILL_SWITCH_EQUITY:.2f}. "
+                f"HALTED flag persisted — new entries disabled; existing spreads remain managed."
+            )
             return True
         return False
+
+    def get_daily_history(self, symbol: str) -> pd.DataFrame:
+        """380-day daily bars fetched once per ET trading day per symbol (completed sessions only)."""
+        today_str = today_et().strftime("%Y-%m-%d")
+        key = (today_str, symbol)
+        if key not in self.history_cache:
+            # Evict prior-day entries so memory never grows across sessions
+            for stale in [k for k in self.history_cache if k[0] != today_str]:
+                del self.history_cache[stale]
+            df = self.tradier.get_history(symbol, days=380)
+            if df.empty:
+                return df  # don't cache empty responses; retry on next scan
+            if "date" in df.columns:
+                df = df[df["date"].astype(str) < today_str].reset_index(drop=True)
+            self.history_cache[key] = df
+        return self.history_cache[key]
 
     def market_circuit_breaker_tripped(self) -> bool:
         quotes = self.tradier.get_quotes(["SPY", "QQQ"])
         for idx in ["SPY", "QQQ"]:
             q = quotes.get(idx, {})
-            df = self.tradier.get_history(idx, days=40)
+            df = self.get_daily_history(idx)
             if df.empty or not q:
                 continue
             atr = compute_atr(df, 14)
@@ -478,28 +617,39 @@ class BullPutBot:
                 return True
         return False
 
+    # --------------------------------------------------------------------------
+    # Candidate selection
+    # --------------------------------------------------------------------------
     def select_bull_put_spread(self, symbol: str, spot_price: float, df_hist: pd.DataFrame):
         expirations = self.tradier.get_expirations(symbol)
-        today = date.today()
+        today = today_et()
         valid_exps = []
         for exp_str in expirations:
             dte = (datetime.strptime(exp_str, "%Y-%m-%d").date() - today).days
             if config.TARGET_DTE_MIN <= dte <= config.TARGET_DTE_MAX:
                 valid_exps.append((abs(dte - 37), exp_str))
         if not valid_exps:
+            log.info(
+                f"{symbol}: Skipping — No expirations in {config.TARGET_DTE_MIN}-{config.TARGET_DTE_MAX} DTE window "
+                f"(available: {len(expirations)})."
+            )
             return None
 
         _, target_exp = sorted(valid_exps)[0]
         chain = self.tradier.get_option_chain(symbol, target_exp)
         puts = [o for o in chain if o.get("option_type") == "put" and o.get("greeks")]
         if not puts:
+            log.info(f"{symbol}: Skipping — Empty put option chain or missing greeks for {target_exp}.")
             return None
 
         atm_put = min(puts, key=lambda x: abs(safe_float(x["strike"]) - spot_price))
         atm_iv = safe_float(atm_put["greeks"].get("mid_iv"), 0.0)
         ivr = compute_iv_rank(df_hist, atm_iv)
         if ivr < config.MIN_IV_RANK:
-            log.info(f"{symbol}: Skipping — IV Rank {ivr:.1f} < {config.MIN_IV_RANK}")
+            log.info(
+                f"{symbol}: Skipping — IV Rank {ivr:.1f} < {config.MIN_IV_RANK} "
+                f"(ATM IV={atm_iv:.3f}, exp={target_exp})."
+            )
             return None
 
         short_candidates = []
@@ -508,107 +658,303 @@ class BullPutBot:
             if abs(delta - config.TARGET_SHORT_DELTA) <= config.DELTA_TOLERANCE:
                 short_candidates.append((abs(delta - config.TARGET_SHORT_DELTA), p))
         if not short_candidates:
+            deltas = [safe_float(p["greeks"].get("delta"), 0.0) for p in puts]
+            nearest_d = min(deltas, key=lambda d: abs(d - config.TARGET_SHORT_DELTA)) if deltas else 0.0
+            log.info(
+                f"{symbol}: Skipping — No short put within delta {config.TARGET_SHORT_DELTA:.2f} ± "
+                f"{config.DELTA_TOLERANCE:.2f} on {target_exp} (nearest delta={nearest_d:.3f})."
+            )
             return None
 
         short_put = sorted(short_candidates, key=lambda x: x[0])[0][1]
         short_strike = safe_float(short_put["strike"])
-        target_long_strike = short_strike - config.SPREAD_WIDTH
 
-        long_matches = [p for p in puts if abs(safe_float(p["strike"]) - target_long_strike) < 0.01]
-        if not long_matches:
+        long_candidates = []
+        for p in puts:
+            p_strike = safe_float(p["strike"])
+            width = round(short_strike - p_strike, 2)
+            if config.SPREAD_WIDTH_MIN <= width <= config.SPREAD_WIDTH_MAX:
+                long_candidates.append((width, p))
+        if not long_candidates:
+            log.info(
+                f"{symbol}: Skipping — No protective long put ${config.SPREAD_WIDTH_MIN:.2f}-${config.SPREAD_WIDTH_MAX:.2f} "
+                f"below short strike ${short_strike:.2f} on {target_exp}."
+            )
             return None
-        long_put = long_matches[0]
+
+        # Pick widest available protective strike within [$2.00, $5.00] (closest to $5.00)
+        _, long_put = max(long_candidates, key=lambda x: x[0])
+        long_strike = safe_float(long_put["strike"])
+        actual_width = round(short_strike - long_strike, 2)
 
         spread_bid = safe_float(short_put.get("bid")) - safe_float(long_put.get("ask"))
         spread_ask = safe_float(short_put.get("ask")) - safe_float(long_put.get("bid"))
-        mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
-        max_loss = (config.SPREAD_WIDTH - mid_credit) * 100.0
-
-        if mid_credit < config.MIN_CREDIT_RECEIVED or max_loss > config.MAX_RISK_PER_TRADE:
-            log.info(f"{symbol}: Skipping — Credit ${mid_credit:.2f} / MaxLoss ${max_loss:.0f} outside limits.")
+        spread_ba_width = round(spread_ask - spread_bid, 2)
+        if spread_ba_width > config.MAX_SPREAD_BID_ASK:
+            log.info(
+                f"{symbol}: Skipping — Spread bid-ask width ${spread_ba_width:.2f} > "
+                f"${config.MAX_SPREAD_BID_ASK:.2f} (${short_strike:.2f}/${long_strike:.2f} on {target_exp}, "
+                f"bid=${spread_bid:.2f}, ask=${spread_ask:.2f})."
+            )
             return None
 
+        mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
+        min_credit_req = round(actual_width * config.MIN_CREDIT_PCT_OF_WIDTH, 2)
+        max_loss = round((actual_width - mid_credit) * 100.0, 2)
+
+        if mid_credit < min_credit_req or max_loss > config.MAX_RISK_PER_TRADE:
+            log.info(
+                f"{symbol}: Skipping — Credit ${mid_credit:.2f} (min ${min_credit_req:.2f} for ${actual_width:.2f} width) "
+                f"or MaxLoss ${max_loss:.0f} (max ${config.MAX_RISK_PER_TRADE:.0f}) outside limits "
+                f"(${short_strike:.2f}/${long_strike:.2f} on {target_exp})."
+            )
+            return None
+
+        log.info(
+            f"{symbol}: Candidate selected — {target_exp} ${short_strike:.2f}/${long_strike:.2f} "
+            f"(width=${actual_width:.2f}, mid=${mid_credit:.2f}, ba=${spread_ba_width:.2f}, IVR={ivr:.1f})"
+        )
         return {
             "symbol": symbol,
             "expiration": target_exp,
             "short_put": short_put,
             "long_put": long_put,
+            "spread_width": actual_width,
             "mid_credit": mid_credit,
             "ivr": ivr
         }
 
-    def walk_and_fill_spread(self, candidate: dict) -> float | None:
-        sym = candidate["symbol"]
-        short_sym = candidate["short_put"]["symbol"]
-        long_sym = candidate["long_put"]["symbol"]
-        start_price = candidate["mid_credit"]
-        min_acceptable = max(config.MIN_CREDIT_RECEIVED, round(start_price - config.MAX_SLIPPAGE_FROM_MID, 2))
+    # --------------------------------------------------------------------------
+    # Order execution helpers (race-safe walking)
+    # --------------------------------------------------------------------------
+    def _query_order(self, order_id: str) -> tuple[str, float]:
+        """Returns (status, abs(avg_fill_price)); ('', 0.0) if the status call itself fails."""
+        try:
+            obj = self.tradier.get_order_status(order_id)
+        except Exception as e:
+            log.error(f"Order {order_id}: status query failed: {e}")
+            return "", 0.0
+        return obj.get("status", ""), abs(safe_float(obj.get("avg_fill_price"), 0.0))
 
+    def _cancel_and_verify(self, sym: str, order_id: str) -> tuple[str, float]:
+        """Cancels an order, then re-queries so a fill that raced the cancel is never lost."""
+        try:
+            self.tradier.cancel_order(order_id)
+        except Exception as e:
+            log.warning(f"{sym}: cancel_order({order_id}) raised {e}; re-checking status...")
+        time.sleep(1)
+        status, fill = self._query_order(order_id)
+        if status not in ("filled",) + self.TERMINAL_FAIL_STATUSES:
+            # Cancel may not have taken effect yet — try once more before giving up
+            try:
+                self.tradier.cancel_order(order_id)
+            except Exception as e:
+                log.warning(f"{sym}: second cancel_order({order_id}) raised {e}")
+            time.sleep(1)
+            status, fill = self._query_order(order_id)
+            if status not in ("filled",) + self.TERMINAL_FAIL_STATUSES:
+                log.critical(f"{sym}: Order {order_id} still '{status}' after two cancel attempts — CHECK BROKER MANUALLY.")
+        return status, fill
+
+    def _walk_limit_order(
+        self, sym: str, order_id: str, order_type: str,
+        start_price: float, bound_price: float, direction: int
+    ) -> float | None:
+        """Walks a working limit order toward `bound_price` until filled.
+
+        direction=-1 for credits (walk price down to floor), +1 for debits (walk price up to cap).
+        Returns the confirmed fill price, or None if the order ended unfilled.
+        """
+        step = walk_step(sym)
         current_price = start_price
-        order_id = self.tradier.place_multileg_order(
-            underlying=sym,
-            order_type="credit",
-            duration="day",
-            limit_price=current_price,
-            leg0_symbol=short_sym,
-            leg0_side="sell_to_open",
-            leg1_symbol=long_sym,
-            leg1_side="buy_to_open",
-            quantity=1
-        )
-        if not order_id:
-            return None
-
-        log.info(f"{sym}: Submitted Bull Put Spread order {order_id} @ ${current_price:.2f} credit")
+        status_errors = 0
 
         while True:
             time.sleep(config.WALK_INTERVAL_SECONDS)
-            status_obj = self.tradier.get_order_status(order_id)
-            status = status_obj.get("status", "")
+            status, fill = self._query_order(order_id)
 
             if status == "filled":
-                avg_fill = safe_float(status_obj.get("avg_fill_price"), current_price)
-                log.info(f"{sym}: FILLED order {order_id} @ ${avg_fill:.2f} credit!")
-                return avg_fill
+                fill = fill or current_price
+                log.info(f"{sym}: FILLED order {order_id} @ ${fill:.2f} {order_type}")
+                return fill
 
-            if status in ("canceled", "rejected", "expired"):
+            if status in self.TERMINAL_FAIL_STATUSES:
                 log.warning(f"{sym}: Order {order_id} ended with status '{status}'")
                 return None
 
-            next_price = round(current_price - config.WALK_STEP_DOLLARS, 2)
-            if next_price < min_acceptable:
-                log.info(f"{sym}: Slippage cap reached (${min_acceptable:.2f}). Canceling unfilled order {order_id}.")
-                self.tradier.cancel_order(order_id)
+            if status == "":
+                status_errors += 1
+                if status_errors >= 6:
+                    log.error(f"{sym}: Repeated status failures on {order_id}; canceling.")
+                    status, fill = self._cancel_and_verify(sym, order_id)
+                    return (fill or current_price) if status == "filled" else None
+                continue
+            status_errors = 0
+
+            next_price = round_to_tick(current_price + direction * step, sym)
+            beyond_bound = next_price < bound_price if direction < 0 else next_price > bound_price
+            if beyond_bound:
+                log.info(f"{sym}: Limit bound ${bound_price:.2f} reached. Canceling unfilled order {order_id}.")
+                status, fill = self._cancel_and_verify(sym, order_id)
+                if status == "filled":
+                    fill = fill or current_price
+                    log.info(f"{sym}: Order {order_id} FILLED during cancel @ ${fill:.2f} {order_type}")
+                    return fill
                 return None
 
-            current_price = next_price
-            log.info(f"{sym}: Walking limit credit down to ${current_price:.2f}...")
-            self.tradier.modify_order_price(order_id, "credit", "day", current_price)
+            try:
+                self.tradier.modify_order_price(order_id, order_type, "day", next_price)
+                current_price = next_price
+                log.info(f"{sym}: Walking {order_type} limit to ${current_price:.2f}...")
+            except Exception as e:
+                log.warning(f"{sym}: modify_order_price({order_id}) raised {e}; re-checking status...")
+                time.sleep(1)
+                status, fill = self._query_order(order_id)
+                if status == "filled":
+                    fill = fill or current_price
+                    log.info(f"{sym}: Order {order_id} FILLED (modify raced fill) @ ${fill:.2f} {order_type}")
+                    return fill
+                if status in self.TERMINAL_FAIL_STATUSES:
+                    log.warning(f"{sym}: Order {order_id} ended with status '{status}'")
+                    return None
+                # Otherwise still working at previous price — keep walking from there
+
+    def walk_and_fill_spread(self, candidate: dict) -> float | None:
+        sym = candidate["symbol"]
+        actual_width = safe_float(
+            candidate.get("spread_width"),
+            round(safe_float(candidate["short_put"]["strike"]) - safe_float(candidate["long_put"]["strike"]), 2),
+        )
+        min_credit_floor = max(
+            round(actual_width * config.MIN_CREDIT_PCT_OF_WIDTH, 2),
+            round(actual_width - (config.MAX_RISK_PER_TRADE / 100.0), 2),
+        )
+        start_price = round_to_tick(candidate["mid_credit"], sym)
+        min_acceptable = round_to_tick(
+            max(min_credit_floor, start_price - config.MAX_SLIPPAGE_FROM_MID), sym, "up"
+        )
+        if start_price < min_acceptable:
+            log.info(f"{sym}: Tick-rounded credit ${start_price:.2f} below minimum ${min_acceptable:.2f}; skipping.")
+            return None
+
+        try:
+            order_id = self.tradier.place_multileg_order(
+                underlying=sym,
+                order_type="credit",
+                duration="day",
+                limit_price=start_price,
+                leg0_symbol=candidate["short_put"]["symbol"],
+                leg0_side="sell_to_open",
+                leg1_symbol=candidate["long_put"]["symbol"],
+                leg1_side="buy_to_open",
+                quantity=1
+            )
+        except Exception as e:
+            log.error(f"{sym}: Entry order submission failed: {e}")
+            return None
+        if not order_id:
+            return None
+
+        log.info(f"{sym}: Submitted Bull Put Spread order {order_id} @ ${start_price:.2f} credit")
+        return self._walk_limit_order(sym, order_id, "credit", start_price, min_acceptable, direction=-1)
+
+    def place_take_profit(self, sym: str, short_symbol: str, long_symbol: str,
+                          entry_credit: float, quantity: int) -> str:
+        """Places the GTC 50% take-profit. Returns order id, or '' on failure (retried by manage_exits)."""
+        tp_debit = max(
+            tick_size(sym),
+            round_to_tick(entry_credit * (1.0 - config.TAKE_PROFIT_PCT), sym, "down")
+        )
+        try:
+            tp_order_id = self.tradier.place_multileg_order(
+                underlying=sym,
+                order_type="debit",
+                duration="gtc",
+                limit_price=tp_debit,
+                leg0_symbol=short_symbol,
+                leg0_side="buy_to_close",
+                leg1_symbol=long_symbol,
+                leg1_side="sell_to_close",
+                quantity=quantity,
+                tag="take_profit_50pct"
+            )
+        except Exception as e:
+            log.error(f"{sym}: GTC take-profit placement failed ({e}); will retry next scan.")
+            return ""
+        if tp_order_id:
+            log.info(f"{sym}: GTC 50% Take-Profit placed (Order {tp_order_id}) @ ${tp_debit:.2f} debit.")
+        return tp_order_id
+
+    def walk_and_close_spread(self, pos: dict, close_cost: float) -> float | None:
+        """Closes a spread with a walking debit limit. Returns confirmed fill debit or None."""
+        sym = pos["symbol"]
+        actual_width = safe_float(pos.get("spread_width"), 0.0)
+        if actual_width <= 0:
+            s_strike = parse_occ_strike(pos.get("short_symbol", ""))
+            l_strike = parse_occ_strike(pos.get("long_symbol", ""))
+            if s_strike is not None and l_strike is not None and s_strike > l_strike:
+                actual_width = round(s_strike - l_strike, 2)
+            else:
+                actual_width = config.SPREAD_WIDTH_MAX
+        cap = round_to_tick(min(close_cost + config.EXIT_MAX_CHASE, actual_width), sym, "down")
+        start_price = max(tick_size(sym), min(round_to_tick(close_cost, sym, "up"), cap))
+        try:
+            order_id = self.tradier.place_multileg_order(
+                underlying=sym,
+                order_type="debit",
+                duration="day",
+                limit_price=start_price,
+                leg0_symbol=pos["short_symbol"],
+                leg0_side="buy_to_close",
+                leg1_symbol=pos["long_symbol"],
+                leg1_side="sell_to_close",
+                quantity=pos["quantity"],
+                tag="risk_exit"
+            )
+        except Exception as e:
+            log.error(f"{sym}: Exit order submission failed: {e}")
+            return None
+        if not order_id:
+            return None
+
+        log.info(f"{sym}: Submitted closing order {order_id} @ ${start_price:.2f} debit (cap ${cap:.2f})")
+        return self._walk_limit_order(sym, order_id, "debit", start_price, cap, direction=+1)
+
+    # --------------------------------------------------------------------------
+    # Position management
+    # --------------------------------------------------------------------------
+    def _record_take_profit(self, pos: dict, tp_id: str, fill: float):
+        sym = pos["symbol"]
+        exit_debit = fill or pos["entry_credit"] * (1.0 - config.TAKE_PROFIT_PCT)
+        pnl = (pos["entry_credit"] - exit_debit) * 100.0 * pos["quantity"]
+        log.info(f"{sym}: 50% Take-Profit GTC order {tp_id} FILLED! Realized P&L: +${pnl:.2f}")
+        self.db.log_journal(
+            "TAKE_PROFIT", sym, pos["sector"], pos["expiration"],
+            pos["short_symbol"], pos["long_symbol"], pos.get("entry_rsi") or 0.0,
+            pos.get("entry_ivr") or 0.0, pos["entry_credit"], exit_debit, pnl,
+            f"GTC order {tp_id} filled"
+        )
+        self.db.remove_spread(sym)
 
     def manage_exits(self):
         active = self.db.get_active_spreads()
         if not active:
             return
 
-        today = date.today()
+        today = today_et()
         for pos in active:
             sym = pos["symbol"]
             tp_id = pos["tp_order_id"]
 
             if tp_id:
-                tp_status_obj = self.tradier.get_order_status(tp_id)
-                if tp_status_obj.get("status") == "filled":
-                    exit_debit = safe_float(tp_status_obj.get("avg_fill_price"), pos["entry_credit"] * 0.5)
-                    pnl = (pos["entry_credit"] - exit_debit) * 100.0 * pos["quantity"]
-                    log.info(f"{sym}: 50% Take-Profit GTC order {tp_id} FILLED! Realized P&L: +${pnl:.2f}")
-                    self.db.log_journal(
-                        "TAKE_PROFIT", sym, pos["sector"], pos["expiration"],
-                        pos["short_symbol"], pos["long_symbol"], pos.get("entry_rsi", 0),
-                        pos.get("entry_ivr", 0), pos["entry_credit"], exit_debit, pnl,
-                        f"GTC order {tp_id} filled"
-                    )
-                    self.db.remove_spread(sym)
+                tp_status, tp_fill = self._query_order(tp_id)
+                if tp_status == "filled":
+                    self._record_take_profit(pos, tp_id, tp_fill)
                     continue
+                if tp_status in self.TERMINAL_FAIL_STATUSES:
+                    log.warning(f"{sym}: TP order {tp_id} is '{tp_status}'; clearing so it can be re-placed.")
+                    self.db.update_tp_order(sym, "")
+                    tp_id = ""
 
             quotes = self.tradier.get_quotes([pos["short_symbol"], pos["long_symbol"]])
             q_short = quotes.get(pos["short_symbol"], {})
@@ -620,34 +966,48 @@ class BullPutBot:
             stop_trigger = pos["entry_credit"] * config.STOP_LOSS_MULTIPLE
             dte_remaining = (datetime.strptime(pos["expiration"], "%Y-%m-%d").date() - today).days
 
-            if close_cost >= stop_trigger or dte_remaining <= config.TIME_STOP_DTE:
-                event_type = "STOP_LOSS" if close_cost >= stop_trigger else "TIME_STOP"
-                reason = f"{event_type} (mark=${close_cost:.2f}, stop=${stop_trigger:.2f}, DTE={dte_remaining})"
-                log.warning(f"{sym}: Triggering {reason}. Canceling GTC TP {tp_id} and closing spread...")
-                if tp_id:
-                    self.tradier.cancel_order(tp_id)
-                    time.sleep(1)
-                limit_exit = round(close_cost + 0.05, 2)
-                self.tradier.place_multileg_order(
-                    underlying=sym,
-                    order_type="debit",
-                    duration="day",
-                    limit_price=limit_exit,
-                    leg0_symbol=pos["short_symbol"],
-                    leg0_side="buy_to_close",
-                    leg1_symbol=pos["long_symbol"],
-                    leg1_side="sell_to_close",
-                    quantity=pos["quantity"],
-                    tag="risk_exit"
-                )
-                est_pnl = (pos["entry_credit"] - close_cost) * 100.0 * pos["quantity"]
-                self.db.log_journal(
-                    event_type, sym, pos["sector"], pos["expiration"],
-                    pos["short_symbol"], pos["long_symbol"], pos.get("entry_rsi", 0),
-                    pos.get("entry_ivr", 0), pos["entry_credit"], close_cost, est_pnl, reason
-                )
-                self.db.remove_spread(sym)
+            if not (close_cost >= stop_trigger or dte_remaining <= config.TIME_STOP_DTE):
+                if not tp_id:
+                    new_tp = self.place_take_profit(
+                        sym, pos["short_symbol"], pos["long_symbol"], pos["entry_credit"], pos["quantity"]
+                    )
+                    if new_tp:
+                        self.db.update_tp_order(sym, new_tp)
+                continue
 
+            event_type = "STOP_LOSS" if close_cost >= stop_trigger else "TIME_STOP"
+            reason = f"{event_type} (mark=${close_cost:.2f}, stop=${stop_trigger:.2f}, DTE={dte_remaining})"
+            log.warning(f"{sym}: Triggering {reason}. Canceling GTC TP {tp_id or '(none)'} and closing spread...")
+
+            if tp_id:
+                tp_status, tp_fill = self._cancel_and_verify(sym, tp_id)
+                if tp_status == "filled":
+                    log.info(f"{sym}: TP {tp_id} filled before cancel took effect — skipping risk exit.")
+                    self._record_take_profit(pos, tp_id, tp_fill)
+                    continue
+                if tp_status not in self.TERMINAL_FAIL_STATUSES:
+                    log.error(f"{sym}: TP {tp_id} not confirmed canceled ('{tp_status}'); retrying exit next scan.")
+                    continue
+                self.db.update_tp_order(sym, "")
+
+            exit_debit = self.walk_and_close_spread(pos, close_cost)
+            if exit_debit is None:
+                log.error(f"{sym}: {event_type} exit NOT filled; position kept in state and retried next scan.")
+                continue
+
+            pnl = (pos["entry_credit"] - exit_debit) * 100.0 * pos["quantity"]
+            log.warning(f"{sym}: {event_type} exit FILLED @ ${exit_debit:.2f} debit. Realized P&L: ${pnl:.2f}")
+            self.db.log_journal(
+                event_type, sym, pos["sector"], pos["expiration"],
+                pos["short_symbol"], pos["long_symbol"], pos.get("entry_rsi") or 0.0,
+                pos.get("entry_ivr") or 0.0, pos["entry_credit"], exit_debit, pnl,
+                f"{reason} | filled @ ${exit_debit:.2f}"
+            )
+            self.db.remove_spread(sym)
+
+    # --------------------------------------------------------------------------
+    # Entry scanning
+    # --------------------------------------------------------------------------
     def scan_for_entries(self):
         self.scan_count += 1
         active = self.db.get_active_spreads()
@@ -674,12 +1034,14 @@ class BullPutBot:
             if spot <= 0:
                 continue
 
-            df = self.tradier.get_history(sym, days=380)
-            if len(df) < 200:
+            df = self.get_daily_history(sym)
+            if len(df) < 199:
                 continue
 
-            sma_200 = float(df["close"].rolling(200).mean().iloc[-1])
-            rsi = compute_rsi(df["close"], config.RSI_PERIOD)
+            # Append today's live price as the latest close so RSI/SMA200 reflect intraday moves
+            live_closes = pd.concat([df["close"], pd.Series([spot])], ignore_index=True)
+            sma_200 = float(live_closes.tail(200).mean())
+            rsi = compute_rsi(live_closes, config.RSI_PERIOD)
             lowest_rsi_list.append((rsi, sym, spot, sma_200))
 
             if spot < sma_200 or rsi > config.RSI_OVERSOLD_THRESHOLD:
@@ -689,6 +1051,14 @@ class BullPutBot:
 
             candidate = self.select_bull_put_spread(sym, spot, df)
             if not candidate:
+                continue
+
+            short_strike = safe_float(candidate["short_put"]["strike"])
+            cached_rejection = self.db.get_cached_setup_rejection(sym, short_strike)
+            if cached_rejection is not None:
+                log.info(
+                    f"{sym}: Skipping — Setup @ ${short_strike:.2f} short strike already rejected today ({cached_rejection})"
+                )
                 continue
 
             veto, news_reason = self.ai.should_veto_news(sym)
@@ -714,28 +1084,19 @@ class BullPutBot:
             fill_credit = self.walk_and_fill_spread(candidate)
 
             if fill_credit:
-                tp_debit = round(fill_credit * (1.0 - config.TAKE_PROFIT_PCT), 2)
-                tp_order_id = self.tradier.place_multileg_order(
-                    underlying=sym,
-                    order_type="debit",
-                    duration="gtc",
-                    limit_price=tp_debit,
-                    leg0_symbol=candidate["short_put"]["symbol"],
-                    leg0_side="buy_to_close",
-                    leg1_symbol=candidate["long_put"]["symbol"],
-                    leg1_side="sell_to_close",
-                    quantity=1,
-                    tag="take_profit_50pct"
-                )
+                short_symbol = candidate["short_put"]["symbol"]
+                long_symbol = candidate["long_put"]["symbol"]
+                # Persist the position BEFORE placing the TP so it can never be orphaned from state
                 self.db.add_spread({
                     "symbol": sym,
                     "sector": sector,
                     "expiration": candidate["expiration"],
-                    "short_symbol": candidate["short_put"]["symbol"],
-                    "long_symbol": candidate["long_put"]["symbol"],
+                    "short_symbol": short_symbol,
+                    "long_symbol": long_symbol,
+                    "spread_width": candidate["spread_width"],
                     "quantity": 1,
                     "entry_credit": fill_credit,
-                    "tp_order_id": tp_order_id,
+                    "tp_order_id": "",
                     "opened_at": datetime.now(ET).isoformat(),
                     "entry_rsi": rsi,
                     "entry_ivr": candidate["ivr"],
@@ -743,26 +1104,24 @@ class BullPutBot:
                 })
                 self.db.log_journal(
                     "OPEN", sym, sector, candidate["expiration"],
-                    candidate["short_put"]["symbol"], candidate["long_put"]["symbol"],
-                    rsi, candidate["ivr"], fill_credit, 0.0, 0.0, ai_summary
+                    short_symbol, long_symbol, rsi, candidate["ivr"], fill_credit, 0.0, 0.0, ai_summary
                 )
+                tp_order_id = self.place_take_profit(sym, short_symbol, long_symbol, fill_credit, 1)
+                if tp_order_id:
+                    self.db.update_tp_order(sym, tp_order_id)
                 active_symbols.add(sym)
                 active_sectors.add(sector)
-                log.info(f"{sym}: GTC 50% Take-Profit placed (Order {tp_order_id}) @ ${tp_debit:.2f} debit.")
 
         # Every 5 scans (~15 mins), log top 5 most oversold tickers so you know the scanner is healthy
         if self.scan_count % 5 == 1 and lowest_rsi_list:
             top5 = sorted(lowest_rsi_list)[:5]
             summary = ", ".join([f"{s} (RSI {r:.1f}, ${p:.2f}/SMA200 ${m:.2f})" for r, s, p, m in top5])
-            log.info(f"Heartbeat Watchlist Top-5 Lowest RSI: {summary}")
+            log.info(f"Heartbeat Watchlist Top-5 Lowest RSI (live): {summary}")
 
     def run(self):
         log.info("Starting BullPutBot loop...")
         while True:
             try:
-                if self.check_kill_switch():
-                    break
-
                 now_et = datetime.now(ET)
                 current_t = now_et.time()
 
@@ -771,9 +1130,15 @@ class BullPutBot:
                     continue
 
                 if config.EXIT_START_TIME <= current_t <= config.EXIT_END_TIME:
+                    try:
+                        entries_blocked = self.check_kill_switch()
+                    except Exception as e:
+                        log.error(f"Kill-switch equity check failed ({e}); blocking entries this cycle (fail-closed).")
+                        entries_blocked = True
+
                     if self.tradier.get_market_state() == "open":
                         self.manage_exits()
-                        if config.ENTRY_START_TIME <= current_t <= config.ENTRY_END_TIME:
+                        if not entries_blocked and config.ENTRY_START_TIME <= current_t <= config.ENTRY_END_TIME:
                             self.scan_for_entries()
 
                 time.sleep(config.SCAN_INTERVAL_SECONDS)

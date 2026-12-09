@@ -5,13 +5,15 @@ from datetime import time
 STARTING_CAPITAL = 5000.00
 KILL_SWITCH_EQUITY = 4250.00      # Hard halt if account drops 15%
 MAX_OPEN_POSITIONS = 3            # Max concurrent spreads (~$1,100-$1,215 max total risk)
-MAX_RISK_PER_TRADE = 405.00       # $5.00 wide spread minus >= $0.95 credit = <= $405 risk
-SPREAD_WIDTH = 5.00               # $5 between short put and long protective put
-MIN_CREDIT_RECEIVED = 0.95        # Minimum $95 credit per $5-wide spread (19% of width)
+MAX_RISK_PER_TRADE = 405.00       # Max risk per 1-lot spread (<= $405 on up to $5-wide spread)
+SPREAD_WIDTH_MIN = 2.00           # Minimum protective put distance below short put ($2.00)
+SPREAD_WIDTH_MAX = 5.00           # Maximum / target protective put distance below short put ($5.00)
+MIN_CREDIT_PCT_OF_WIDTH = 0.19    # Require credit >= 19% of actual spread width
+MAX_SPREAD_BID_ASK = 0.20         # Skip spreads whose natural bid-ask width exceeds $0.20
 
 # Entry Technical & Volatility Thresholds
 RSI_PERIOD = 14
-RSI_OVERSOLD_THRESHOLD = 32.0     # Trigger only on sharp pullbacks
+RSI_OVERSOLD_THRESHOLD = 38.0     # Trigger on healthy pullbacks in uptrends (Spot > SMA200)
 MIN_IV_RANK = 45.0                # Require elevated option premiums (IVR >= 45)
 TARGET_DTE_MIN = 30
 TARGET_DTE_MAX = 45
@@ -30,6 +32,13 @@ TIME_STOP_DTE = 14                # Close any remaining position at 14 DTE
 WALK_INTERVAL_SECONDS = 10
 WALK_STEP_DOLLARS = 0.01
 MAX_SLIPPAGE_FROM_MID = 0.15      # Set to 0.15 for Sandbox delayed quotes; tighten to 0.06 in Production
+EXIT_MAX_CHASE = 0.25             # Risk exits walk the debit up to close_cost + $0.25 before re-trying next scan
+
+# Option chains on these underlyings quote in $0.05 increments; limits must be nickel-rounded
+NICKEL_TICK_SYMBOLS = set()
+
+# FreeNewsAPI in_title queries for tickers too short to search reliably by symbol
+TICKER_NEWS_QUERY = {}
 SCAN_INTERVAL_SECONDS = 180       # Scan watchlist every 3 minutes
 
 # U.S. Eastern Time Windows
@@ -38,17 +47,14 @@ ENTRY_END_TIME = time(15, 30)     # Stop opening new trades 30 mins before close
 EXIT_START_TIME = time(9, 35)
 EXIT_END_TIME = time(15, 55)
 
-# 50 High-Liquidity Optionable Stocks Grouped by Sector (Max 1 active trade per sector)
-# Replaced BRK.B (dot symbol breaks option chain lookup) and ultra-high-priced BKNG/KLAC (no $5 strikes)
+# 14 High-Liquidity Optionable ETFs Grouped by Macro/Sector Bucket (Max 1 active trade per bucket)
 WATCHLIST_BY_SECTOR = {
-    "Semiconductors": ["NVDA", "TSM", "AVGO", "TXN", "AMD", "ADI", "QCOM", "MU"],         # 8
-    "MegaCap_Tech": ["AAPL", "MSFT", "META", "GOOGL", "PLTR", "PANW"],                    # 6
-    "Consumer_Discretionary": ["AMZN", "TSLA", "HD", "MCD", "TJX", "SBUX", "NKE"],        # 7
-    "Financials": ["JPM", "C", "V", "MA", "BAC", "GS", "MS"],                             # 7
-    "Healthcare": ["LLY", "JNJ", "ABBV", "UNH", "MRK", "TMO", "AMGN"],                    # 7
-    "Energy": ["XOM", "CVX", "COP", "MPC", "VLO"],                                        # 5
-    "Industrials": ["GE", "CAT", "RTX", "GEV", "DE", "UNP"],                              # 6
-    "Communication_Media": ["NFLX", "DIS", "CMCSA", "VZ"]                                 # 4
+    "Broad_Index": ["SPY", "QQQ", "IWM"],          # Deepest liquidity in the world ($0.01-$0.05 spreads)
+    "Semiconductors": ["SMH", "SOXX"],             # High-beta tech leaders with rich option premiums
+    "Tech_Growth": ["XLK", "XLY"],                 # Mega-cap Tech & Consumer Discretionary
+    "Cyclicals_Value": ["XLF", "KRE", "XLI"],      # Financials, Regional Banks, Industrials
+    "Commodities_Energy": ["XLE", "GLD"],          # Energy & Gold (inflation / geopolitical hedge)
+    "Rates_Defensive": ["TLT", "XLV"]              # 20Y Treasuries & Healthcare (low equity beta)
 }
 
 TICKER_TO_SECTOR = {

@@ -4,3 +4,5 @@
 2026-12-05 12:03:50,330 [INFO] HTTP Request: POST https://generativelanguage.googleapis.com/v1/models/gemini-4-hydrogen:generateContent "HTTP/1.1 200 OK"
 2026-12-05 15:08:03,841 [INFO] Initialized TradierClient in SANDBOX mode (https://sandbox.tradier.com/v1)
 2026-12-05 15:08:06,334 [INFO] Initialized GeminiRiskAnalyst with model 'gemini-4-hydrogen'
+2026-12-09 10:46:44,874 [INFO] XLF: Candidate selected — 2027-01-13 $45.00/$42.00 (width=$3.00, mid=$0.63, ba=$0.14, IVR=50.0)
+2026-12-09 10:46:44,874 [INFO] XLF: Skipping — Spread bid-ask width $0.25 > $0.20 ($45.00/$42.00 on 2027-01-13, bid=$0.60, ask=$0.85).
