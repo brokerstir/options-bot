@@ -37,8 +37,27 @@ EXIT_MAX_CHASE = 0.25             # Risk exits walk the debit up to close_cost +
 # Option chains on these underlyings quote in $0.05 increments; limits must be nickel-rounded
 NICKEL_TICK_SYMBOLS = set()
 
-# FreeNewsAPI in_title queries for tickers too short to search reliably by symbol
-TICKER_NEWS_QUERY = {}
+# Shared Macro News Digest (fetched at most once every 45 minutes across the entire ETF watchlist)
+MACRO_NEWS_QUERIES = ["Federal Reserve", "inflation", "stock market"]
+MACRO_CACHE_TTL_MINUTES = 45
+
+# Plain-English industry/asset search terms for FreeNewsAPI in_title queries across all 14 ETFs
+TICKER_NEWS_QUERY = {
+    "SPY": "S&P 500",
+    "QQQ": "Nasdaq",
+    "IWM": "small cap stocks",
+    "SMH": "semiconductor",
+    "SOXX": "chipmakers",
+    "XLK": "tech stocks",
+    "XLY": "consumer spending",
+    "XLF": "bank stocks",
+    "KRE": "regional banks",
+    "XLI": "industrials",
+    "XLE": "crude oil",
+    "GLD": "gold prices",
+    "TLT": "Treasury yields",
+    "XLV": "healthcare stocks",
+}
 SCAN_INTERVAL_SECONDS = 180       # Scan watchlist every 3 minutes
 
 # U.S. Eastern Time Windows

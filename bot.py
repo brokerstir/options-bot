@@ -1,6 +1,7 @@
 # bot.py
 import os
 import csv
+import json
 import math
 import time
 import sqlite3
@@ -75,8 +76,28 @@ def parse_occ_strike(option_symbol: str) -> float | None:
 # ==============================================================================
 # 1. PYDANTIC SCHEMAS FOR GEMINI STRUCTURED OUTPUTS
 # ==============================================================================
+class MacroRiskDigest(BaseModel):
+    systemic_halt: bool = Field(
+        description=(
+            "True ONLY if an acute, market-wide shock or imminent Tier-1 macro event "
+            "(FOMC decision, CPI, PCE, Non-Farm Payrolls within 24 hours, systemic liquidity crisis, "
+            "or major tariff shock) threatens all risk assets; otherwise False."
+        )
+    )
+    stressed_sectors: list[str] = Field(
+        default_factory=list,
+        description=(
+            "List of sector bucket names from WATCHLIST_BY_SECTOR experiencing acute sector-wide stress "
+            "in today's market reports; empty list if none."
+        ),
+    )
+    summary: str = Field(description="Concise 1-sentence macro/sector wrap.")
+
+
 class NewsVetoDecision(BaseModel):
-    veto: bool = Field(description="True to block the trade due to fundamental shock/earnings; False to allow.")
+    veto: bool = Field(
+        description="True ONLY to block the ETF trade due to an acute sector/asset-class or Tier-1 macro shock; False to allow."
+    )
     reason: str = Field(description="Concise 1-sentence explanation.")
 
 
@@ -105,6 +126,19 @@ class StateDB:
                 PRIMARY KEY (trade_date, symbol)
             )
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS macro_news_cache (
+                cache_bucket TEXT PRIMARY KEY,
+                systemic_halt INTEGER DEFAULT 0,
+                vetoed_sectors_json TEXT,
+                macro_summary TEXT,
+                created_at TEXT
+            )
+        """)
+        cur.execute("PRAGMA table_info(macro_news_cache)")
+        mc_cols = {row[1] for row in cur.fetchall()}
+        if "systemic_halt" not in mc_cols:
+            cur.execute("ALTER TABLE macro_news_cache ADD COLUMN systemic_halt INTEGER DEFAULT 0")
         cur.execute("PRAGMA table_info(setup_rejections)")
         sr_cols = {row[1] for row in cur.fetchall()}
         if sr_cols and "short_strike" not in sr_cols:
@@ -190,6 +224,48 @@ class StateDB:
         cur.execute(
             "INSERT OR REPLACE INTO ai_vetoes VALUES (?, ?, ?, ?)",
             (today, symbol, int(veto), reason)
+        )
+        self.conn.commit()
+
+    @staticmethod
+    def current_macro_bucket() -> str:
+        now_et = datetime.now(ET)
+        today_et_str = now_et.strftime("%Y-%m-%d")
+        minutes_since_midnight = now_et.hour * 60 + now_et.minute
+        ttl = max(1, int(config.MACRO_CACHE_TTL_MINUTES))
+        slot_index = minutes_since_midnight // ttl
+        return f"{today_et_str}_{slot_index}"
+
+    def get_macro_cache(self, cache_bucket: str) -> tuple[bool, list[str], str] | None:
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT systemic_halt, vetoed_sectors_json, macro_summary FROM macro_news_cache WHERE cache_bucket=?",
+            (cache_bucket,)
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        try:
+            sectors = json.loads(row[1]) if row[1] else []
+        except (TypeError, ValueError):
+            sectors = []
+        return bool(row[0]), sectors, row[2] or ""
+
+    def save_macro_cache(self, cache_bucket: str, systemic_halt: bool, stressed_sectors: list[str], summary: str):
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+            INSERT OR REPLACE INTO macro_news_cache
+            (cache_bucket, systemic_halt, vetoed_sectors_json, macro_summary, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                cache_bucket,
+                int(bool(systemic_halt)),
+                json.dumps(list(stressed_sectors)),
+                summary,
+                datetime.now(ET).isoformat(),
+            ),
         )
         self.conn.commit()
 
@@ -429,18 +505,18 @@ class GeminiRiskAnalyst:
         self.model = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
         log.info(f"Initialized GeminiRiskAnalyst with model '{self.model}'")
 
-    def _fetch_recent_headlines(self, symbol: str) -> tuple[bool, list[str], str]:
-        """Returns (fetch_succeeded, headlines, status_note) so rate limits never fail open."""
+    def _query_freenews(self, query_term: str, label: str, limit: int = 8) -> tuple[bool, list[tuple[str, str]], str]:
+        """Queries FreeNewsAPI `in_title` and returns (ok, [(title, formatted_line), ...], status_note)."""
         if not self.news_key:
             return False, [], "FREENEWS_API_KEY missing in .env"
 
         url = "https://api.freenewsapi.io/v1/news"
         headers = {"x-api-key": self.news_key}
         params = {
-            "in_title": config.TICKER_NEWS_QUERY.get(symbol, symbol),
+            "in_title": query_term,
             "language": "en",
             "country": "us",
-            "limit": 8
+            "limit": limit,
         }
         try:
             r = requests.get(url, headers=headers, params=params, timeout=10)
@@ -448,55 +524,165 @@ class GeminiRiskAnalyst:
             rem_mo = r.headers.get("X-RateLimit-Remaining-Month", "?")
 
             if r.status_code == 429:
-                msg = f"FREENEWS RATE LIMIT HIT (429) for {symbol} | MinRem={rem_min}, MonthRem={rem_mo}"
+                msg = f"FREENEWS RATE LIMIT HIT (429) for {label} ('{query_term}') | MinRem={rem_min}, MonthRem={rem_mo}"
                 log.error(msg)
                 return False, [], msg
 
             if r.status_code >= 400:
-                msg = f"FreeNewsAPI HTTP {r.status_code} for {symbol}: {r.text[:160]}"
+                msg = f"FreeNewsAPI HTTP {r.status_code} for {label} ('{query_term}'): {r.text[:160]}"
                 log.error(msg)
                 return False, [], msg
 
-            log.info(f"FreeNewsAPI quota check ({symbol}): {rem_min}/min remaining, {rem_mo}/month remaining")
+            log.info(f"FreeNewsAPI quota check ({label} -> '{query_term}'): {rem_min}/min remaining, {rem_mo}/month remaining")
             if rem_mo != "?" and int(rem_mo) <= 25:
                 log.warning(f"LOW FREENEWS MONTHLY QUOTA WARNING: Only {rem_mo} requests left this month!")
 
             payload = r.json()
             articles = payload.get("data") or payload.get("articles") or []
-            results = []
-            for a in articles[:8]:
-                title = a.get("title", "")
-                desc = a.get("subtitle") or a.get("description") or ""
+            items: list[tuple[str, str]] = []
+            for a in articles[:limit]:
+                title = (a.get("title") or "").strip()
+                desc = (a.get("subtitle") or a.get("description") or "").strip()
                 if title:
-                    results.append(f"- {title}: {desc}".strip())
-            return True, results, "OK"
+                    line = f"- {title}: {desc}".strip() if desc else f"- {title}"
+                    items.append((title, line))
+            return True, items, "OK"
         except Exception as e:
-            msg = f"FreeNewsAPI connection error for {symbol}: {e}"
+            msg = f"FreeNewsAPI connection error for {label} ('{query_term}'): {e}"
             log.error(msg)
             return False, [], msg
 
-    def should_veto_news(self, symbol: str) -> tuple[bool, str]:
+    def _fetch_recent_headlines(self, symbol: str) -> tuple[bool, list[str], str]:
+        """Returns (fetch_succeeded, headlines, status_note) so rate limits never fail open."""
+        query_term = config.TICKER_NEWS_QUERY.get(symbol, symbol)
+        ok, items, status_note = self._query_freenews(query_term, label=symbol, limit=8)
+        return ok, [line for _, line in items], status_note
+
+    def get_macro_risk_digest(self) -> MacroRiskDigest:
+        """Tier-1 shared macro/sector digest cached per MACRO_CACHE_TTL_MINUTES bucket in SQLite."""
+        bucket = self.db.current_macro_bucket()
+        cached = self.db.get_macro_cache(bucket)
+        if cached is not None:
+            sys_halt, stressed, summary = cached
+            return MacroRiskDigest(systemic_halt=sys_halt, stressed_sectors=stressed, summary=summary)
+
+        seen_titles: set[str] = set()
+        combined_headlines: list[str] = []
+        for idx, q_term in enumerate(config.MACRO_NEWS_QUERIES):
+            if idx > 0:
+                time.sleep(0.4)
+            ok, items, status_note = self._query_freenews(q_term, label=f"MACRO:{q_term}", limit=8)
+            if not ok:
+                # FAIL-CLOSED without caching so the next scan retries cleanly
+                return MacroRiskDigest(
+                    systemic_halt=True,
+                    stressed_sectors=[],
+                    summary=f"Fail-closed ({status_note})",
+                )
+            for title, line in items:
+                norm_title = title.lower()
+                if norm_title not in seen_titles:
+                    seen_titles.add(norm_title)
+                    combined_headlines.append(line)
+
+        if not combined_headlines:
+            summary = "No adverse macro headlines returned in recent feed."
+            self.db.save_macro_cache(bucket, False, [], summary)
+            log.info(f"Macro digest updated: systemic_halt=False, stressed_sectors=[], summary={summary}")
+            return MacroRiskDigest(systemic_halt=False, stressed_sectors=[], summary=summary)
+
+        valid_buckets = list(config.WATCHLIST_BY_SECTOR.keys())
+        sector_map_lines = [
+            f"  - {b_name}: {', '.join(tickers)}"
+            for b_name, tickers in config.WATCHLIST_BY_SECTOR.items()
+        ]
+        prompt = (
+            "You are the macro & sector risk gatekeeper for an automated options bot selling 30-45 DTE "
+            "Bull Put Credit Spreads on liquid U.S. ETFs after technical pullbacks in uptrends (Spot > 200-day SMA).\n\n"
+            "Valid sector bucket names and their ETFs:\n"
+            + "\n".join(sector_map_lines)
+            + "\n\nRecent macro & market headlines:\n"
+            + "\n".join(combined_headlines)
+            + "\n\nInstructions:\n"
+            "1. Set systemic_halt=true ONLY if headlines indicate an acute, market-wide shock or imminent Tier-1 "
+            "macro event within 24 hours (FOMC rate decision, CPI, PCE, Non-Farm Payrolls within 24 hours, "
+            "systemic liquidity/banking crisis, or major market-wide tariff shock) that threatens all risk assets. "
+            "Set systemic_halt=false for routine Fed commentary, normal pullbacks, or retrospective market wraps.\n"
+            f"2. Populate stressed_sectors using ONLY exact bucket names from {valid_buckets} experiencing acute, "
+            "sector-wide stress in today's market reports (e.g., sweeping chip export controls -> 'Semiconductors', "
+            "regional banking stress -> 'Cyclicals_Value', crude/OPEC shock -> 'Commodities_Energy'). "
+            "Leave stressed_sectors empty ([]) for normal rotation or routine commentary.\n"
+            "3. Provide a concise 1-sentence macro/sector wrap in summary."
+        )
+        try:
+            resp = self.gemini.models.generate_content(
+                model=self.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=MacroRiskDigest,
+                ),
+            )
+            decision = MacroRiskDigest.model_validate_json(resp.text)
+            clean_sectors = list(
+                dict.fromkeys(s for s in decision.stressed_sectors if s in config.WATCHLIST_BY_SECTOR)
+            )
+            self.db.save_macro_cache(bucket, decision.systemic_halt, clean_sectors, decision.summary)
+            log.info(
+                f"Macro digest updated: systemic_halt={decision.systemic_halt}, "
+                f"stressed_sectors={clean_sectors}, summary={decision.summary}"
+            )
+            return MacroRiskDigest(
+                systemic_halt=decision.systemic_halt,
+                stressed_sectors=clean_sectors,
+                summary=decision.summary,
+            )
+        except Exception as e:
+            log.error(f"Gemini Macro Digest API error: {e}")
+            return MacroRiskDigest(
+                systemic_halt=True,
+                stressed_sectors=[],
+                summary=f"Fail-closed due to Gemini API error: {e}",
+            )
+
+    def should_veto_news(self, symbol: str, sector: str) -> tuple[bool, str]:
+        # Tier 1: Shared Macro & Sector Report Check
+        digest = self.get_macro_risk_digest()
+        if digest.systemic_halt:
+            return True, f"Macro halt: {digest.summary}"
+
+        if sector in digest.stressed_sectors:
+            reason = f"Sector stress ({sector}): {digest.summary}"
+            self.db.save_veto(symbol, True, reason)
+            return True, reason
+
+        # Tier 2: Targeted ETF Industry-Keyword Check
         cached = self.db.get_cached_veto(symbol)
         if cached is not None:
             return cached
 
+        query_term = config.TICKER_NEWS_QUERY.get(symbol, symbol)
         ok, headlines, status_note = self._fetch_recent_headlines(symbol)
         if not ok:
             # FAIL-CLOSED: Do NOT cache API/rate-limit errors for the whole day; block this attempt safely
             return True, f"Fail-closed: {status_note}"
 
         if not headlines:
-            self.db.save_veto(symbol, False, "No adverse headlines returned in recent feed.")
-            return False, "No adverse headlines returned in recent feed."
+            msg = f"No adverse headlines returned for '{query_term}'."
+            self.db.save_veto(symbol, False, msg)
+            return False, msg
 
         prompt = (
-            f"You are an institutional risk filter for an automated options bot considering selling a "
-            f"Bull Put Credit Spread on {symbol} after an oversold dip.\n"
-            f"Review these recent headlines:\n" + "\n".join(headlines) + "\n\n"
-            f"Set veto=true ONLY if {symbol} faces a fundamental shock or binary event: upcoming or just-released "
-            f"earnings within 48 hours, guidance cut, CEO/CFO resignation, SEC/DOJ investigation, accounting probe, "
-            f"product recall, or FDA rejection. Set veto=false if the drop is normal technical pullback, "
-            f"sector sympathy, or routine market noise."
+            f"You are an institutional ETF & macro risk filter for an automated options bot considering selling a "
+            f"30-45 DTE Bull Put Credit Spread on {symbol} (Sector Bucket: {sector}, Search Theme: '{query_term}') "
+            f"after an oversold dip in a primary uptrend (Spot > 200-day SMA).\n\n"
+            f"Review these recent '{query_term}' headlines:\n" + "\n".join(headlines) + "\n\n"
+            f"Because {symbol} is a diversified ETF rather than a single company, do NOT veto for isolated "
+            f"single-stock earnings, individual executive changes, or routine analyst commentary.\n"
+            f"Set veto=true ONLY if {symbol} faces an acute sector/asset-class shock: emergency Fed or central-bank "
+            f"intervention, major new export controls or tariffs, bank failure contagion, OPEC production shock, "
+            f"or an imminent Tier-1 macro data release (FOMC, CPI, PCE, Non-Farm Payrolls) within 24 hours.\n"
+            f"Set veto=false for routine technical pullbacks, profit-taking, or normal market commentary."
         )
         try:
             resp = self.gemini.models.generate_content(
@@ -1061,7 +1247,7 @@ class BullPutBot:
                 )
                 continue
 
-            veto, news_reason = self.ai.should_veto_news(sym)
+            veto, news_reason = self.ai.should_veto_news(sym, sector)
             if veto:
                 log.info(f"{sym}: Gemini NEWS VETO — {news_reason}")
                 self.db.log_journal(
