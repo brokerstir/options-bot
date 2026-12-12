@@ -402,12 +402,15 @@ class TradierClient:
         return df.dropna().reset_index(drop=True)
 
     def get_expirations(self, symbol: str) -> list[str]:
-        data = self._get("/markets/options/expirations", {"symbol": symbol, "includeAllRoots": "false"})
+        data = self._get("/markets/options/expirations", {"symbol": symbol, "includeAllRoots": "true"})
         exp = data.get("expirations") or {}
-        if "expiration" not in exp:
-            return []
-        dates = exp["expiration"]
-        return [dates] if isinstance(dates, str) else dates
+        if "date" in exp:
+            dates = exp["date"]
+            return [dates] if isinstance(dates, str) else dates
+        if "expiration" in exp:
+            dates = exp["expiration"]
+            return [dates] if isinstance(dates, str) else dates
+        return []
 
     def get_option_chain(self, symbol: str, expiration: str) -> list[dict]:
         data = self._get(
