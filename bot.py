@@ -767,7 +767,10 @@ class BullPutBot:
         if self.db.is_halted():
             return True
         equity = self.tradier.get_account_equity()
-        if equity > 0 and equity < config.KILL_SWITCH_EQUITY:
+        if equity <= 0:
+            log.warning(f"Account equity returned ${equity:.2f}; blocking new entries this cycle (fail-closed).")
+            return True
+        if equity < config.KILL_SWITCH_EQUITY:
             self.db.set_halted(True)
             log.critical(
                 f"KILL SWITCH TRIGGERED: Equity ${equity:.2f} < ${config.KILL_SWITCH_EQUITY:.2f}. "
