@@ -8,8 +8,8 @@ MAX_OPEN_POSITIONS = 3            # Max concurrent spreads (~$1,100-$1,215 max t
 MAX_RISK_PER_TRADE = 405.00       # Max risk per 1-lot spread (<= $405 on up to $5-wide spread)
 SPREAD_WIDTH_MIN = 2.00           # Minimum protective put distance below short put ($2.00)
 SPREAD_WIDTH_MAX = 5.00           # Maximum / target protective put distance below short put ($5.00)
-MIN_CREDIT_PCT_OF_WIDTH = 0.19    # Require credit >= 19% of actual spread width
-MAX_SPREAD_BID_ASK = 0.20         # Skip spreads whose natural bid-ask width exceeds $0.20
+MIN_CREDIT_PCT_OF_WIDTH = 0.15    # Require credit >= 15% of actual spread width
+MAX_SPREAD_BID_ASK = 0.25         # Skip spreads whose natural bid-ask width exceeds $0.25
 
 # Entry Technical & Volatility Thresholds
 RSI_PERIOD = 14

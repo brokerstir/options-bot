@@ -874,47 +874,49 @@ class BullPutBot:
             )
             return None
 
-        # Pick widest available protective strike within [$2.00, $5.00] (closest to $5.00)
-        _, long_put = max(long_candidates, key=lambda x: x[0])
-        long_strike = safe_float(long_put["strike"])
-        actual_width = round(short_strike - long_strike, 2)
+        # Try protective strikes from widest to narrowest within [$2.00, $5.00]
+        widest_diag = None
+        for actual_width, long_put in sorted(long_candidates, key=lambda x: x[0], reverse=True):
+            long_strike = safe_float(long_put["strike"])
+            spread_bid = safe_float(short_put.get("bid")) - safe_float(long_put.get("ask"))
+            spread_ask = safe_float(short_put.get("ask")) - safe_float(long_put.get("bid"))
+            spread_ba_width = round(spread_ask - spread_bid, 2)
+            mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
+            min_credit_req = round(actual_width * config.MIN_CREDIT_PCT_OF_WIDTH, 2)
+            max_loss = round((actual_width - mid_credit) * 100.0, 2)
 
-        spread_bid = safe_float(short_put.get("bid")) - safe_float(long_put.get("ask"))
-        spread_ask = safe_float(short_put.get("ask")) - safe_float(long_put.get("bid"))
-        spread_ba_width = round(spread_ask - spread_bid, 2)
-        if spread_ba_width > config.MAX_SPREAD_BID_ASK:
-            log.info(
-                f"{symbol}: Skipping — Spread bid-ask width ${spread_ba_width:.2f} > "
-                f"${config.MAX_SPREAD_BID_ASK:.2f} (${short_strike:.2f}/${long_strike:.2f} on {target_exp}, "
-                f"bid=${spread_bid:.2f}, ask=${spread_ask:.2f})."
-            )
-            return None
+            if (
+                spread_ba_width <= config.MAX_SPREAD_BID_ASK
+                and mid_credit >= min_credit_req
+                and max_loss <= config.MAX_RISK_PER_TRADE
+            ):
+                log.info(
+                    f"{symbol}: Candidate selected — {target_exp} ${short_strike:.2f}/${long_strike:.2f} "
+                    f"(width=${actual_width:.2f}, mid=${mid_credit:.2f}, ba=${spread_ba_width:.2f}, IVR={ivr:.1f})"
+                )
+                return {
+                    "symbol": symbol,
+                    "expiration": target_exp,
+                    "short_put": short_put,
+                    "long_put": long_put,
+                    "spread_width": actual_width,
+                    "mid_credit": mid_credit,
+                    "ivr": ivr
+                }
 
-        mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
-        min_credit_req = round(actual_width * config.MIN_CREDIT_PCT_OF_WIDTH, 2)
-        max_loss = round((actual_width - mid_credit) * 100.0, 2)
-
-        if mid_credit < min_credit_req or max_loss > config.MAX_RISK_PER_TRADE:
-            log.info(
-                f"{symbol}: Skipping — Credit ${mid_credit:.2f} (min ${min_credit_req:.2f} for ${actual_width:.2f} width) "
-                f"or MaxLoss ${max_loss:.0f} (max ${config.MAX_RISK_PER_TRADE:.0f}) outside limits "
-                f"(${short_strike:.2f}/${long_strike:.2f} on {target_exp})."
-            )
-            return None
+            if widest_diag is None:
+                widest_diag = (
+                    f"${short_strike:.2f}/${long_strike:.2f} width=${actual_width:.2f} on {target_exp}: "
+                    f"ba=${spread_ba_width:.2f} (max ${config.MAX_SPREAD_BID_ASK:.2f}), "
+                    f"credit=${mid_credit:.2f} (min ${min_credit_req:.2f}), "
+                    f"max_loss=${max_loss:.0f} (max ${config.MAX_RISK_PER_TRADE:.0f})"
+                )
 
         log.info(
-            f"{symbol}: Candidate selected — {target_exp} ${short_strike:.2f}/${long_strike:.2f} "
-            f"(width=${actual_width:.2f}, mid=${mid_credit:.2f}, ba=${spread_ba_width:.2f}, IVR={ivr:.1f})"
+            f"{symbol}: Skipping — No spread across {len(long_candidates)} width(s) passed filters "
+            f"(widest {widest_diag})."
         )
-        return {
-            "symbol": symbol,
-            "expiration": target_exp,
-            "short_put": short_put,
-            "long_put": long_put,
-            "spread_width": actual_width,
-            "mid_credit": mid_credit,
-            "ivr": ivr
-        }
+        return None
 
     # --------------------------------------------------------------------------
     # Order execution helpers (race-safe walking)
