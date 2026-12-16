@@ -267,5 +267,140 @@ class TestPromptsAlignment(unittest.TestCase):
         self.assertIn(today_iso, calls[1][1]["contents"])
 
 
+class TestTier2EntryCorrelationAndCooldown(unittest.TestCase):
+    def _make_history_df(self, closes, atr_range=2.0):
+        return pd.DataFrame({
+            "open": closes,
+            "high": [c + atr_range / 2.0 for c in closes],
+            "low": [c - atr_range / 2.0 for c in closes],
+            "close": closes,
+            "volume": [1_000_000] * len(closes),
+        })
+
+    def _make_bot(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db_path = os.path.join(tmpdir.name, "tier2.db")
+        journal_path = os.path.join(tmpdir.name, "journal.csv")
+
+        p_journal = patch.object(bot, "JOURNAL_FILE", journal_path)
+        p_journal.start()
+        self.addCleanup(p_journal.stop)
+
+        b = bot.BullPutBot.__new__(bot.BullPutBot)
+        b.db = bot.StateDB(db_path=db_path)
+        b.tradier = MagicMock()
+        b.ai = MagicMock()
+        b.scan_count = 0
+        b.history_cache = {}
+        b.stop_breach_counts = {}
+        b.market_circuit_breaker_tripped = MagicMock(return_value=False)
+        return b
+
+    def test_spot_too_close_to_sma200_skipped(self):
+        b = self._make_bot()
+        # Rising 200-day series around 100, recent sharp dip so RSI <= 38, ATR14 = 2.0 -> buffer = 1.0
+        closes = [95.0 + 0.05 * i for i in range(195)] + [104.0, 103.0, 102.0, 101.0, 100.5, 100.2, 100.1, 100.0, 99.9, 99.8]
+        df = self._make_history_df(closes, atr_range=2.0)
+        sma_200 = float(pd.Series(closes[-199:] + [100.3]).mean())
+        # Place spot just $0.10 above SMA200 (< SMA200 + 0.5 * 2.0 = SMA200 + 1.0)
+        spot = round(sma_200 + 0.10, 2)
+
+        b.tradier.get_quotes.return_value = {"XLF": {"last": spot}}
+        b.get_daily_history = MagicMock(return_value=df)
+        b.select_bull_put_spread = MagicMock()
+
+        with patch.object(config, "ALL_TICKERS", ["XLF"]):
+            b.scan_for_entries()
+
+        b.select_bull_put_spread.assert_not_called()
+
+    def test_short_strike_above_sma200_filtered_out(self):
+        b = self._make_bot()
+        exp_str = (bot.today_et() + timedelta(days=37)).strftime("%Y-%m-%d")
+        b.tradier.get_expirations.return_value = [exp_str]
+        # Construct history with varying volatility regimes so IVR passes (>= 45)
+        closes = [100.0 + (0.5 if i % 2 == 0 else -0.5) for i in range(120)] + [
+            100.0 + (2.5 if i % 2 == 0 else -2.5) for i in range(100)
+        ]
+        df = self._make_history_df(closes, atr_range=1.0)
+
+        # Only short put in delta range has strike 105.0 > SMA200 (102.0) -> must be skipped by strike <= SMA200
+        b.tradier.get_option_chain.return_value = [
+            {
+                "symbol": "XLF270122P00105000",
+                "option_type": "put",
+                "strike": 105.0,
+                "bid": 1.20,
+                "ask": 1.30,
+                "greeks": {"delta": -0.25, "mid_iv": 0.90},
+            },
+            {
+                "symbol": "XLF270122P00100000",
+                "option_type": "put",
+                "strike": 100.0,
+                "bid": 0.30,
+                "ask": 0.40,
+                "greeks": {"delta": -0.10, "mid_iv": 0.90},
+            },
+        ]
+        with self.assertLogs("BullPutBot", level="INFO") as cm:
+            res = b.select_bull_put_spread("XLF", spot_price=108.0, df_hist=df, sma_200=102.0)
+        self.assertIsNone(res)
+        self.assertTrue(any("strike <= SMA200" in line for line in cm.output))
+
+    def test_qqq_blocked_when_smh_open_in_us_tech_growth(self):
+        b = self._make_bot()
+        # SMH is already open (from yesterday so daily entry cap isn't hit)
+        b.db.add_spread({
+            "symbol": "SMH",
+            "sector": "Semiconductors",
+            "expiration": "2027-01-22",
+            "short_symbol": "SMH270122P00220000",
+            "long_symbol": "SMH270122P00215000",
+            "spread_width": 5.0,
+            "quantity": 1,
+            "entry_credit": 1.00,
+            "tp_order_id": "TP_SMH",
+            "opened_at": "2026-12-10T10:15:00-05:00",
+            "entry_rsi": 35.0,
+            "entry_ivr": 55.0,
+            "ai_notes": "ok",
+        })
+        b.tradier.get_quotes.return_value = {"QQQ": {"last": 500.0}}
+        b.get_daily_history = MagicMock()
+        b.select_bull_put_spread = MagicMock()
+
+        with patch.object(config, "ALL_TICKERS", ["QQQ"]):
+            b.scan_for_entries()
+
+        # QQQ belongs to US_Tech_Growth (same correlation group as SMH), so it must be blocked before history/chain calls
+        b.get_daily_history.assert_not_called()
+        b.select_bull_put_spread.assert_not_called()
+
+    def test_freenews_error_cooldown_prevents_repeated_calls(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = bot.StateDB(db_path=os.path.join(tmpdir.name, "cool.db"))
+
+        analyst = bot.GeminiRiskAnalyst.__new__(bot.GeminiRiskAnalyst)
+        analyst.db = db
+        analyst.news_key = "k"
+        analyst.model = "gemini-test"
+        analyst.gemini = MagicMock()
+
+        mock_query = MagicMock(return_value=(False, [], "FREENEWS RATE LIMIT HIT (429)"))
+        with patch.object(analyst, "_query_freenews", mock_query):
+            d1 = analyst.get_macro_risk_digest()
+            self.assertTrue(d1.systemic_halt)
+            self.assertEqual(mock_query.call_count, 1)
+
+            # Second call within 15-min cooldown must fail closed from cache without hitting FreeNewsAPI again
+            d2 = analyst.get_macro_risk_digest()
+            self.assertTrue(d2.systemic_halt)
+            self.assertIn("cooldown", d2.summary)
+            self.assertEqual(mock_query.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

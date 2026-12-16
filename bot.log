@@ -17,3 +17,30 @@
 2026-12-16 14:07:46,132 [WARNING] XLV: STOP_LOSS exit FILLED @ $1.32 debit. Realized P&L: $-72.00
 2026-12-16 14:07:46,137 [INFO] XLV: Submitted closing order ORD99 @ $1.30 debit (cap $1.75)
 2026-12-16 14:07:46,158 [INFO] Macro digest updated: systemic_halt=False, stressed_sectors=[], summary=calm
+2026-12-16 14:35:58,433 [INFO] Environment guardrails OK: TRADIER_ENV=prod, IS_SANDBOX=True, MAX_SPREAD_BID_ASK=$0.25
+2026-12-16 14:35:58,434 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://api.tradier.com/v1, hybrid=True)
+2026-12-16 14:35:58,435 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://sandbox.tradier.com/v1, hybrid=False)
+2026-12-16 14:35:58,448 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-16 14:35:58,448 [INFO] XLV: Spread mid-price recovered ($0.80 < stop $1.20); resetting stop-loss breach counter.
+2026-12-16 14:35:58,448 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-16 14:35:58,448 [WARNING] XLV: Triggering STOP_LOSS (mid=$1.30, ask=$1.50, stop=$1.20, DTE=35). Canceling GTC TP TP1 and closing spread...
+2026-12-16 14:35:58,449 [WARNING] XLV: STOP_LOSS exit FILLED @ $1.32 debit. Realized P&L: $-72.00
+2026-12-16 14:35:58,452 [INFO] XLV: Submitted closing order ORD99 @ $1.30 debit (cap $1.75)
+2026-12-16 14:35:58,475 [INFO] Macro digest updated: systemic_halt=False, stressed_sectors=[], summary=calm
+2026-12-16 14:35:58,483 [INFO] QQQ (Broad_Index): Skipping — Correlation group 'US_Tech_Growth' already at cap (1/1).
+2026-12-16 14:35:58,486 [INFO] XLF: Skipping — IV Rank 0.0 < 45.0 (ATM IV=0.900, exp=2027-01-22).
+2026-12-16 14:35:58,491 [INFO] XLF (Cyclicals_Value): Skipping — Spot $100.15 too close to SMA200 (< SMA200 $100.05 + 0.5x ATR $2.00 = $101.05, RSI=18.8).
+2026-12-16 14:35:58,491 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLF (RSI 18.8, $100.15/SMA200 $100.05)
+2026-12-16 14:36:36,238 [INFO] Environment guardrails OK: TRADIER_ENV=prod, IS_SANDBOX=True, MAX_SPREAD_BID_ASK=$0.25
+2026-12-16 14:36:36,239 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://api.tradier.com/v1, hybrid=True)
+2026-12-16 14:36:36,239 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://sandbox.tradier.com/v1, hybrid=False)
+2026-12-16 14:36:36,244 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-16 14:36:36,244 [INFO] XLV: Spread mid-price recovered ($0.80 < stop $1.20); resetting stop-loss breach counter.
+2026-12-16 14:36:36,245 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-16 14:36:36,245 [WARNING] XLV: Triggering STOP_LOSS (mid=$1.30, ask=$1.50, stop=$1.20, DTE=35). Canceling GTC TP TP1 and closing spread...
+2026-12-16 14:36:36,245 [WARNING] XLV: STOP_LOSS exit FILLED @ $1.32 debit. Realized P&L: $-72.00
+2026-12-16 14:36:36,248 [INFO] XLV: Submitted closing order ORD99 @ $1.30 debit (cap $1.75)
+2026-12-16 14:36:36,263 [INFO] Macro digest updated: systemic_halt=False, stressed_sectors=[], summary=calm
+2026-12-16 14:36:36,271 [INFO] QQQ (Broad_Index): Skipping — Correlation group 'US_Tech_Growth' already at cap (1/1).
+2026-12-16 14:36:36,279 [INFO] XLF (Cyclicals_Value): Skipping — Spot $100.15 too close to SMA200 (< SMA200 $100.05 + 0.5x ATR $2.00 = $101.05, RSI=18.8).
+2026-12-16 14:36:36,279 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLF (RSI 18.8, $100.15/SMA200 $100.05)

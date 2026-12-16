@@ -29,6 +29,9 @@ MAX_SPREAD_BID_ASK = 1.25 if IS_SANDBOX else 0.25  # Delayed-quote tolerance iso
 # Entry Technical & Volatility Thresholds
 RSI_PERIOD = 14
 RSI_OVERSOLD_THRESHOLD = 38.0     # Trigger on healthy pullbacks in uptrends (Spot > SMA200)
+SMA200_ATR_BUFFER_MULT = 0.5      # Require Spot >= SMA200 + 0.5 * ATR14
+SMA200_SLOPE_LOOKBACK = 5         # Require SMA200_today >= SMA200_5d_ago
+REQUIRE_SHORT_BELOW_SMA200 = True # Filter candidate short puts to strike <= SMA200
 MIN_IV_RANK = 45.0                # Require elevated option premiums (IVR >= 45)
 TARGET_DTE_MIN = 30
 TARGET_DTE_MAX = 45
@@ -42,7 +45,7 @@ MARKET_ATR_MULTIPLIER = 1.5
 TAKE_PROFIT_PCT = 0.50            # Close at 50% of max profit
 STOP_LOSS_MULTIPLE = 2.0          # Close if spread mid-price reaches 2.0x initial credit (100% loss)
 STOP_LOSS_CONFIRM_SCANS = 2       # Require 2 consecutive scan confirmations before stop-loss exit
-TIME_STOP_DTE = 14                # Close any remaining position at 14 DTE
+TIME_STOP_DTE = 21                # Close any remaining position at 21 DTE before late-cycle gamma acceleration
 
 # Execution & Walking Loop
 WALK_INTERVAL_SECONDS = 10
@@ -56,6 +59,7 @@ NICKEL_TICK_SYMBOLS = set()
 # Shared Macro News Digest (fetched at most once every 45 minutes across the entire ETF watchlist)
 MACRO_NEWS_QUERIES = ["Federal Reserve", "inflation", "stock market"]
 MACRO_CACHE_TTL_MINUTES = 45
+MACRO_ERROR_COOLDOWN_MINUTES = 15 # Fail-closed cooldown after FreeNewsAPI errors / HTTP 429
 
 # Plain-English industry/asset search terms for FreeNewsAPI in_title queries across all 14 ETFs
 TICKER_NEWS_QUERY = {
@@ -98,3 +102,13 @@ TICKER_TO_SECTOR = {
     for ticker in tickers
 }
 ALL_TICKERS = list(TICKER_TO_SECTOR.keys())
+
+# Cross-Bucket Correlation Caps & Daily Entry Pace
+CORRELATION_GROUPS = {
+    "QQQ": "US_Tech_Growth",
+    "SMH": "US_Tech_Growth",
+    "SOXX": "US_Tech_Growth",
+    "XLK": "US_Tech_Growth",
+}
+MAX_OPEN_PER_CORRELATION_GROUP = 1
+MAX_NEW_ENTRIES_PER_DAY = 1

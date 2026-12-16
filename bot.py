@@ -292,6 +292,54 @@ class StateDB:
         )
         self.conn.commit()
 
+    def get_macro_error_cooldown(self) -> tuple[bool, list[str], str] | None:
+        """Returns active fail-closed cooldown entry if within MACRO_ERROR_COOLDOWN_MINUTES."""
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT systemic_halt, vetoed_sectors_json, macro_summary, created_at "
+            "FROM macro_news_cache WHERE cache_bucket='__ERROR_COOLDOWN__'"
+        )
+        row = cur.fetchone()
+        if not row or not row[3]:
+            return None
+        try:
+            created_dt = datetime.fromisoformat(row[3])
+            if created_dt.tzinfo is None:
+                created_dt = ET.localize(created_dt)
+            age_seconds = (datetime.now(ET) - created_dt).total_seconds()
+            if age_seconds < config.MACRO_ERROR_COOLDOWN_MINUTES * 60:
+                return bool(row[0]), [], row[2] or ""
+        except (TypeError, ValueError):
+            return None
+        return None
+
+    def save_macro_error_cooldown(self, summary: str):
+        self.save_macro_cache("__ERROR_COOLDOWN__", True, [], summary)
+
+    def count_entries_today(self) -> int:
+        """Counts OPEN entries today across StateDB active_spreads and trade_journal.csv."""
+        today_str = today_et().strftime("%Y-%m-%d")
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT COUNT(*) FROM active_spreads WHERE opened_at LIKE ?",
+            (f"{today_str}%",),
+        )
+        db_count = int((cur.fetchone() or [0])[0])
+
+        journal_count = 0
+        if os.path.exists(JOURNAL_FILE):
+            try:
+                with open(JOURNAL_FILE, "r", newline="") as f:
+                    reader = csv.DictReader(f)
+                    for row in reader:
+                        ts = (row.get("timestamp_et") or "").strip()
+                        ev = (row.get("event") or "").strip()
+                        if ts.startswith(today_str) and ev == "OPEN":
+                            journal_count += 1
+            except Exception as e:
+                log.warning(f"Could not read {JOURNAL_FILE} for daily entry count: {e}")
+        return max(db_count, journal_count)
+
     def get_cached_setup_rejection(self, symbol: str, short_strike: float):
         today = datetime.now(ET).strftime("%Y-%m-%d")
         strike_key = round(float(short_strike), 2)
@@ -603,6 +651,15 @@ class GeminiRiskAnalyst:
             sys_halt, stressed, summary = cached
             return MacroRiskDigest(systemic_halt=sys_halt, stressed_sectors=stressed, summary=summary)
 
+        cooldown = self.db.get_macro_error_cooldown()
+        if cooldown is not None:
+            sys_halt, stressed, summary = cooldown
+            return MacroRiskDigest(
+                systemic_halt=sys_halt,
+                stressed_sectors=stressed,
+                summary=f"(cooldown) {summary}",
+            )
+
         seen_titles: set[str] = set()
         combined_headlines: list[str] = []
         for idx, q_term in enumerate(config.MACRO_NEWS_QUERIES):
@@ -610,11 +667,13 @@ class GeminiRiskAnalyst:
                 time.sleep(0.4)
             ok, items, status_note = self._query_freenews(q_term, label=f"MACRO:{q_term}", limit=8)
             if not ok:
-                # FAIL-CLOSED without caching so the next scan retries cleanly
+                # FAIL-CLOSED with short cooldown so consecutive 3-min scans don't burn remaining API quota
+                fail_summary = f"Fail-closed ({status_note})"
+                self.db.save_macro_error_cooldown(fail_summary)
                 return MacroRiskDigest(
                     systemic_halt=True,
                     stressed_sectors=[],
-                    summary=f"Fail-closed ({status_note})",
+                    summary=fail_summary,
                 )
             for title, line in items:
                 norm_title = title.lower()
@@ -857,7 +916,9 @@ class BullPutBot:
     # --------------------------------------------------------------------------
     # Candidate selection
     # --------------------------------------------------------------------------
-    def select_bull_put_spread(self, symbol: str, spot_price: float, df_hist: pd.DataFrame):
+    def select_bull_put_spread(
+        self, symbol: str, spot_price: float, df_hist: pd.DataFrame, sma_200: float | None = None
+    ):
         expirations = self.tradier.get_expirations(symbol)
         today = today_et()
         valid_exps = []
@@ -891,15 +952,23 @@ class BullPutBot:
 
         short_candidates = []
         for p in puts:
+            p_strike = safe_float(p.get("strike"), 0.0)
+            if config.REQUIRE_SHORT_BELOW_SMA200 and sma_200 is not None and p_strike > sma_200:
+                continue
             delta = safe_float(p["greeks"].get("delta"), 0.0)
             if abs(delta - config.TARGET_SHORT_DELTA) <= config.DELTA_TOLERANCE:
                 short_candidates.append((abs(delta - config.TARGET_SHORT_DELTA), p))
         if not short_candidates:
             deltas = [safe_float(p["greeks"].get("delta"), 0.0) for p in puts]
             nearest_d = min(deltas, key=lambda d: abs(d - config.TARGET_SHORT_DELTA)) if deltas else 0.0
+            sma_note = (
+                f" with strike <= SMA200 (${sma_200:.2f})"
+                if config.REQUIRE_SHORT_BELOW_SMA200 and sma_200 is not None
+                else ""
+            )
             log.info(
                 f"{symbol}: Skipping — No short put within delta {config.TARGET_SHORT_DELTA:.2f} ± "
-                f"{config.DELTA_TOLERANCE:.2f} on {target_exp} (nearest delta={nearest_d:.3f})."
+                f"{config.DELTA_TOLERANCE:.2f}{sma_note} on {target_exp} (nearest delta={nearest_d:.3f})."
             )
             return None
 
@@ -1283,19 +1352,36 @@ class BullPutBot:
         if len(active) >= config.MAX_OPEN_POSITIONS:
             return
 
+        entries_today = self.db.count_entries_today()
+        if entries_today >= config.MAX_NEW_ENTRIES_PER_DAY:
+            return
+
         if self.market_circuit_breaker_tripped():
             return
 
         active_symbols = {p["symbol"] for p in active}
         active_sectors = {p["sector"] for p in active}
+        active_corr_counts: dict[str, int] = {}
+        for p in active:
+            grp = config.CORRELATION_GROUPS.get(p["symbol"], p["sector"])
+            active_corr_counts[grp] = active_corr_counts.get(grp, 0) + 1
+
         quotes = self.tradier.get_quotes(config.ALL_TICKERS)
         lowest_rsi_list = []
+        qualified_candidates = []
+        slope_lookback = max(1, int(config.SMA200_SLOPE_LOOKBACK))
 
+        # Stage 1: Evaluate all technical & option-chain candidates before ranking
         for sym in config.ALL_TICKERS:
-            if len(self.db.get_active_spreads()) >= config.MAX_OPEN_POSITIONS:
-                break
             sector = config.TICKER_TO_SECTOR[sym]
+            corr_group = config.CORRELATION_GROUPS.get(sym, sector)
             if sym in active_symbols or sector in active_sectors:
+                continue
+            if active_corr_counts.get(corr_group, 0) >= config.MAX_OPEN_PER_CORRELATION_GROUP:
+                log.info(
+                    f"{sym} ({sector}): Skipping — Correlation group '{corr_group}' already at cap "
+                    f"({active_corr_counts[corr_group]}/{config.MAX_OPEN_PER_CORRELATION_GROUP})."
+                )
                 continue
 
             q = quotes.get(sym, {})
@@ -1310,16 +1396,62 @@ class BullPutBot:
             # Append today's live price as the latest close so RSI/SMA200 reflect intraday moves
             live_closes = pd.concat([df["close"], pd.Series([spot])], ignore_index=True)
             sma_200 = float(live_closes.tail(200).mean())
+            sma_200_prev = (
+                float(live_closes.iloc[-(200 + slope_lookback):-slope_lookback].mean())
+                if len(live_closes) >= 200 + slope_lookback
+                else None
+            )
+            atr14 = compute_atr(df, 14)
             rsi = compute_rsi(live_closes, config.RSI_PERIOD)
             lowest_rsi_list.append((rsi, sym, spot, sma_200))
 
-            if spot < sma_200 or rsi > config.RSI_OVERSOLD_THRESHOLD:
+            if rsi > config.RSI_OVERSOLD_THRESHOLD:
                 continue
 
-            log.info(f"{sym} ({sector}): Oversold signal! Spot=${spot:.2f} (> SMA200 ${sma_200:.2f}), RSI={rsi:.1f}")
+            min_spot = sma_200 + (config.SMA200_ATR_BUFFER_MULT * atr14)
+            if spot < min_spot:
+                if spot >= sma_200:
+                    log.info(
+                        f"{sym} ({sector}): Skipping — Spot ${spot:.2f} too close to SMA200 "
+                        f"(< SMA200 ${sma_200:.2f} + {config.SMA200_ATR_BUFFER_MULT}x ATR ${atr14:.2f} = ${min_spot:.2f}, RSI={rsi:.1f})."
+                    )
+                continue
 
-            candidate = self.select_bull_put_spread(sym, spot, df)
+            if sma_200_prev is not None and sma_200 < sma_200_prev:
+                log.info(
+                    f"{sym} ({sector}): Skipping — Falling SMA200 "
+                    f"(${sma_200:.2f} < ${sma_200_prev:.2f} {slope_lookback}d ago, RSI={rsi:.1f})."
+                )
+                continue
+
+            log.info(
+                f"{sym} ({sector}): Oversold signal! Spot=${spot:.2f} "
+                f"(>= SMA200+ATR ${min_spot:.2f}, SMA200=${sma_200:.2f}), RSI={rsi:.1f}"
+            )
+
+            candidate = self.select_bull_put_spread(sym, spot, df, sma_200=sma_200)
             if not candidate:
+                continue
+
+            qualified_candidates.append(
+                (rsi, -candidate["ivr"], sym, sector, corr_group, spot, sma_200, candidate)
+            )
+
+        # Stage 2: Rank by lowest RSI (highest IVR tie-breaker) and execute strongest setup first
+        qualified_candidates.sort(key=lambda item: (item[0], item[1]))
+
+        for rsi, _neg_ivr, sym, sector, corr_group, spot, sma_200, candidate in qualified_candidates:
+            if len(self.db.get_active_spreads()) >= config.MAX_OPEN_POSITIONS:
+                break
+            if entries_today >= config.MAX_NEW_ENTRIES_PER_DAY:
+                break
+            if sym in active_symbols or sector in active_sectors:
+                continue
+            if active_corr_counts.get(corr_group, 0) >= config.MAX_OPEN_PER_CORRELATION_GROUP:
+                log.info(
+                    f"{sym} ({sector}): Skipping — Correlation group '{corr_group}' already at cap "
+                    f"({active_corr_counts[corr_group]}/{config.MAX_OPEN_PER_CORRELATION_GROUP})."
+                )
                 continue
 
             short_strike = safe_float(candidate["short_put"]["strike"])
@@ -1380,6 +1512,8 @@ class BullPutBot:
                     self.db.update_tp_order(sym, tp_order_id)
                 active_symbols.add(sym)
                 active_sectors.add(sector)
+                active_corr_counts[corr_group] = active_corr_counts.get(corr_group, 0) + 1
+                entries_today += 1
 
         # Every 5 scans (~15 mins), log top 5 most oversold tickers so you know the scanner is healthy
         if self.scan_count % 5 == 1 and lowest_rsi_list:
