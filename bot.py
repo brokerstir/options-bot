@@ -15,9 +15,9 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
-import config
 
 load_dotenv()
+import config
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,6 +64,29 @@ def round_to_tick(price: float, symbol: str, direction: str = "nearest") -> floa
     else:
         units = round(units)
     return round(units * tick, 2)
+
+
+def _as_list(val) -> list:
+    """Normalize Tradier API fields that return a single dict/scalar instead of a 1-element list."""
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return val
+    return [val]
+
+
+def validate_environment_guardrails():
+    """Fail fast if a sandbox liquidity tolerance could ever run outside sandbox."""
+    env = os.getenv("TRADIER_ENV", config.TRADIER_ENV).strip().lower()
+    if env != "sandbox" and config.MAX_SPREAD_BID_ASK > 0.25:
+        raise RuntimeError(
+            f"SAFETY GUARDRAIL VIOLATION: TRADIER_ENV='{env}' cannot run with "
+            f"MAX_SPREAD_BID_ASK=${config.MAX_SPREAD_BID_ASK:.2f} (> $0.25)."
+        )
+    log.info(
+        f"Environment guardrails OK: TRADIER_ENV={env}, IS_SANDBOX={config.IS_SANDBOX}, "
+        f"MAX_SPREAD_BID_ASK=${config.MAX_SPREAD_BID_ASK:.2f}"
+    )
 
 
 def parse_occ_strike(option_symbol: str) -> float | None:
@@ -337,21 +360,41 @@ class StateDB:
 # ==============================================================================
 class TradierClient:
     def __init__(self):
-        env = os.getenv("TRADIER_ENV", "sandbox").lower()
+        env = os.getenv("TRADIER_ENV", config.TRADIER_ENV).strip().lower()
+        self.env = env
         self.base_url = (
-            "https://api.tradier.com/v1"
-            if env == "production"
-            else "https://sandbox.tradier.com/v1"
+            "https://sandbox.tradier.com/v1"
+            if env == "sandbox"
+            else "https://api.tradier.com/v1"
         )
         self.account_id = os.getenv("TRADIER_ACCOUNT_ID")
+        access_token = os.getenv("TRADIER_ACCESS_TOKEN")
         self.headers = {
-            "Authorization": f"Bearer {os.getenv('TRADIER_ACCESS_TOKEN')}",
+            "Authorization": f"Bearer {access_token}",
             "Accept": "application/json"
         }
-        log.info(f"Initialized TradierClient in {env.upper()} mode ({self.base_url})")
+        # Optional hybrid market data (read-only GET /markets/* only); account/order endpoints stay on base_url
+        data_base = (os.getenv("TRADIER_DATA_BASE_URL") or "").strip().rstrip("/")
+        self.data_base_url = data_base if data_base else self.base_url
+        data_token = (os.getenv("TRADIER_DATA_TOKEN") or "").strip() or access_token
+        self.data_headers = {
+            "Authorization": f"Bearer {data_token}",
+            "Accept": "application/json"
+        }
+        self.hybrid_data_enabled = (
+            self.data_base_url != self.base_url or data_token != access_token
+        )
+        log.info(
+            f"Initialized TradierClient in {env.upper()} mode "
+            f"(account={self.base_url}, market_data={self.data_base_url}, hybrid={self.hybrid_data_enabled})"
+        )
 
     def _get(self, path: str, params: dict = None) -> dict:
-        resp = requests.get(f"{self.base_url}{path}", headers=self.headers, params=params, timeout=15)
+        if path.startswith("/markets/"):
+            base_url, headers = self.data_base_url, self.data_headers
+        else:
+            base_url, headers = self.base_url, self.headers
+        resp = requests.get(f"{base_url}{path}", headers=headers, params=params, timeout=15)
         resp.raise_for_status()
         return resp.json()
 
@@ -382,20 +425,16 @@ class TradierClient:
     def get_quotes(self, symbols: list[str]) -> dict:
         data = self._get("/markets/quotes", {"symbols": ",".join(symbols), "greeks": "false"})
         quotes_container = data.get("quotes") or {}
-        quotes = quotes_container.get("quote", [])
-        if isinstance(quotes, dict):
-            quotes = [quotes]
+        quotes = _as_list(quotes_container.get("quote"))
         return {q["symbol"]: q for q in quotes if isinstance(q, dict) and "symbol" in q}
 
     def get_history(self, symbol: str, days: int = 380) -> pd.DataFrame:
         start = (today_et() - timedelta(days=days)).strftime("%Y-%m-%d")
         data = self._get("/markets/history", {"symbol": symbol, "interval": "daily", "start": start})
         day_list = data.get("history") or {}
-        if "day" not in day_list:
+        days_data = _as_list(day_list.get("day"))
+        if not days_data:
             return pd.DataFrame()
-        days_data = day_list["day"]
-        if isinstance(days_data, dict):
-            days_data = [days_data]
         df = pd.DataFrame(days_data)
         for col in ["open", "high", "low", "close", "volume"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -405,11 +444,9 @@ class TradierClient:
         data = self._get("/markets/options/expirations", {"symbol": symbol, "includeAllRoots": "true"})
         exp = data.get("expirations") or {}
         if "date" in exp:
-            dates = exp["date"]
-            return [dates] if isinstance(dates, str) else dates
+            return _as_list(exp.get("date"))
         if "expiration" in exp:
-            dates = exp["expiration"]
-            return [dates] if isinstance(dates, str) else dates
+            return _as_list(exp.get("expiration"))
         return []
 
     def get_option_chain(self, symbol: str, expiration: str) -> list[dict]:
@@ -418,10 +455,7 @@ class TradierClient:
             {"symbol": symbol, "expiration": expiration, "greeks": "true"}
         )
         options = data.get("options") or {}
-        if "option" not in options:
-            return []
-        opts = options["option"]
-        return [opts] if isinstance(opts, dict) else opts
+        return _as_list(options.get("option"))
 
     def get_order_status(self, order_id: str) -> dict:
         data = self._get(f"/accounts/{self.account_id}/orders/{order_id}")
@@ -495,7 +529,7 @@ def compute_iv_rank(df: pd.DataFrame, current_atm_iv: float) -> float:
         return 0.0
     hv_min, hv_max = float(hv_valid.min()), float(hv_valid.max())
     if hv_max <= hv_min:
-        return 50.0
+        return 0.0
     ivr = ((current_atm_iv - hv_min) / (hv_max - hv_min)) * 100.0
     return float(np.clip(ivr, 0.0, 100.0))
 
@@ -599,7 +633,10 @@ class GeminiRiskAnalyst:
             f"  - {b_name}: {', '.join(tickers)}"
             for b_name, tickers in config.WATCHLIST_BY_SECTOR.items()
         ]
+        now_et_str = datetime.now(ET).strftime("%Y-%m-%d %H:%M %Z")
+        today_str = today_et().isoformat()
         prompt = (
+            f"Current Date/Time (U.S. Eastern): {today_str} ({now_et_str})\n\n"
             "You are the macro & sector risk gatekeeper for an automated options bot selling 30-45 DTE "
             "Bull Put Credit Spreads on liquid U.S. ETFs after technical pullbacks in uptrends (Spot > 200-day SMA).\n\n"
             "Valid sector bucket names and their ETFs:\n"
@@ -675,7 +712,10 @@ class GeminiRiskAnalyst:
             self.db.save_veto(symbol, False, msg)
             return False, msg
 
+        now_et_str = datetime.now(ET).strftime("%Y-%m-%d %H:%M %Z")
+        today_str = today_et().isoformat()
         prompt = (
+            f"Current Date/Time (U.S. Eastern): {today_str} ({now_et_str})\n\n"
             f"You are an institutional ETF & macro risk filter for an automated options bot considering selling a "
             f"30-45 DTE Bull Put Credit Spread on {symbol} (Sector Bucket: {sector}, Search Theme: '{query_term}') "
             f"after an oversold dip in a primary uptrend (Spot > 200-day SMA).\n\n"
@@ -714,6 +754,8 @@ class GeminiRiskAnalyst:
         cushion_pct = ((spot - short_strike) / spot) * 100.0
         max_loss = (actual_width - candidate["mid_credit"]) * 100.0
         ror = (candidate["mid_credit"] * 100.0) / max_loss if max_loss > 0 else 0.0
+        min_credit_pct = config.MIN_CREDIT_PCT_OF_WIDTH
+        min_ror = min_credit_pct / (1.0 - min_credit_pct) if min_credit_pct < 1.0 else 0.0
 
         prompt = (
             f"Review this proposed 30-45 DTE Bull Put Credit Spread on {candidate['symbol']}:\n"
@@ -723,7 +765,8 @@ class GeminiRiskAnalyst:
             f"- Long Put Strike: ${long_strike:.2f} (Spread Width: ${actual_width:.2f}) | Expiration: {candidate['expiration']}\n"
             f"- Downside Cushion to Short Strike: {cushion_pct:.1f}%\n"
             f"- Est. Credit: ${candidate['mid_credit']:.2f} ($100x) | Max Risk: ${max_loss:.0f} | Return on Risk: {ror:.1%}\n\n"
-            f"Approve (true) if the downside cushion (>=4%), elevated IVR, and return-on-risk (>=19%) represent "
+            f"Approve (true) if the downside cushion (>=4%), elevated IVR, and credit/risk profile "
+            f"(>= {min_credit_pct:.0%} of width / >= {min_ror:.1%} return on risk) represent "
             f"a sound mean-reversion credit spread. Reject (false) if cushion is too tight or risk/reward is skewed."
         )
         try:
@@ -751,11 +794,13 @@ class BullPutBot:
     TERMINAL_FAIL_STATUSES = ("canceled", "rejected", "expired")
 
     def __init__(self):
+        validate_environment_guardrails()
         self.db = StateDB()
         self.tradier = TradierClient()
         self.ai = GeminiRiskAnalyst(self.db)
         self.scan_count = 0
         self.history_cache: dict[tuple[str, str], pd.DataFrame] = {}
+        self.stop_breach_counts: dict[str, int] = {}
         if self.db.is_halted():
             log.critical("Bot started with persistent HALTED flag set: new entries disabled, exits still managed.")
 
@@ -1079,8 +1124,8 @@ class BullPutBot:
             log.info(f"{sym}: GTC 50% Take-Profit placed (Order {tp_order_id}) @ ${tp_debit:.2f} debit.")
         return tp_order_id
 
-    def walk_and_close_spread(self, pos: dict, close_cost: float) -> float | None:
-        """Closes a spread with a walking debit limit. Returns confirmed fill debit or None."""
+    def walk_and_close_spread(self, pos: dict, close_mid: float, close_ask: float | None = None) -> float | None:
+        """Closes a spread with a walking debit limit starting at mid-price and walking toward ask."""
         sym = pos["symbol"]
         actual_width = safe_float(pos.get("spread_width"), 0.0)
         if actual_width <= 0:
@@ -1090,8 +1135,9 @@ class BullPutBot:
                 actual_width = round(s_strike - l_strike, 2)
             else:
                 actual_width = config.SPREAD_WIDTH_MAX
-        cap = round_to_tick(min(close_cost + config.EXIT_MAX_CHASE, actual_width), sym, "down")
-        start_price = max(tick_size(sym), min(round_to_tick(close_cost, sym, "up"), cap))
+        worst_ref = max(close_mid, close_ask) if close_ask is not None else close_mid
+        cap = round_to_tick(min(worst_ref + config.EXIT_MAX_CHASE, actual_width), sym, "down")
+        start_price = max(tick_size(sym), min(round_to_tick(close_mid, sym, "up"), cap))
         try:
             order_id = self.tradier.place_multileg_order(
                 underlying=sym,
@@ -1129,6 +1175,7 @@ class BullPutBot:
             f"GTC order {tp_id} filled"
         )
         self.db.remove_spread(sym)
+        self.stop_breach_counts.pop(sym, None)
 
     def manage_exits(self):
         active = self.db.get_active_spreads()
@@ -1156,11 +1203,35 @@ class BullPutBot:
             if not q_short or not q_long:
                 continue
 
-            close_cost = safe_float(q_short.get("ask")) - safe_float(q_long.get("bid"))
+            close_ask = safe_float(q_short.get("ask")) - safe_float(q_long.get("bid"))
+            close_bid = safe_float(q_short.get("bid")) - safe_float(q_long.get("ask"))
+            close_mid = round((close_ask + close_bid) / 2.0, 2)
             stop_trigger = pos["entry_credit"] * config.STOP_LOSS_MULTIPLE
             dte_remaining = (datetime.strptime(pos["expiration"], "%Y-%m-%d").date() - today).days
 
-            if not (close_cost >= stop_trigger or dte_remaining <= config.TIME_STOP_DTE):
+            stop_confirmed = False
+            if close_mid >= stop_trigger:
+                breaches = self.stop_breach_counts.get(sym, 0) + 1
+                self.stop_breach_counts[sym] = breaches
+                if breaches >= config.STOP_LOSS_CONFIRM_SCANS:
+                    stop_confirmed = True
+                else:
+                    log.warning(
+                        f"{sym}: Stop-loss breach {breaches}/{config.STOP_LOSS_CONFIRM_SCANS} "
+                        f"(mid=${close_mid:.2f}, ask=${close_ask:.2f}, stop=${stop_trigger:.2f}); "
+                        f"awaiting next scan confirmation."
+                    )
+            else:
+                if self.stop_breach_counts.get(sym, 0) > 0:
+                    log.info(
+                        f"{sym}: Spread mid-price recovered (${close_mid:.2f} < stop ${stop_trigger:.2f}); "
+                        f"resetting stop-loss breach counter."
+                    )
+                self.stop_breach_counts.pop(sym, None)
+
+            time_stop_hit = dte_remaining <= config.TIME_STOP_DTE
+
+            if not (stop_confirmed or time_stop_hit):
                 if not tp_id:
                     new_tp = self.place_take_profit(
                         sym, pos["short_symbol"], pos["long_symbol"], pos["entry_credit"], pos["quantity"]
@@ -1169,8 +1240,11 @@ class BullPutBot:
                         self.db.update_tp_order(sym, new_tp)
                 continue
 
-            event_type = "STOP_LOSS" if close_cost >= stop_trigger else "TIME_STOP"
-            reason = f"{event_type} (mark=${close_cost:.2f}, stop=${stop_trigger:.2f}, DTE={dte_remaining})"
+            event_type = "STOP_LOSS" if stop_confirmed else "TIME_STOP"
+            reason = (
+                f"{event_type} (mid=${close_mid:.2f}, ask=${close_ask:.2f}, "
+                f"stop=${stop_trigger:.2f}, DTE={dte_remaining})"
+            )
             log.warning(f"{sym}: Triggering {reason}. Canceling GTC TP {tp_id or '(none)'} and closing spread...")
 
             if tp_id:
@@ -1184,7 +1258,7 @@ class BullPutBot:
                     continue
                 self.db.update_tp_order(sym, "")
 
-            exit_debit = self.walk_and_close_spread(pos, close_cost)
+            exit_debit = self.walk_and_close_spread(pos, close_mid, close_ask=close_ask)
             if exit_debit is None:
                 log.error(f"{sym}: {event_type} exit NOT filled; position kept in state and retried next scan.")
                 continue
@@ -1198,6 +1272,7 @@ class BullPutBot:
                 f"{reason} | filled @ ${exit_debit:.2f}"
             )
             self.db.remove_spread(sym)
+            self.stop_breach_counts.pop(sym, None)
 
     # --------------------------------------------------------------------------
     # Entry scanning

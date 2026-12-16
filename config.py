@@ -1,5 +1,20 @@
 # config.py
+import os
 from datetime import time
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Environment Isolation (Sandbox vs. Production)
+TRADIER_ENV = os.getenv("TRADIER_ENV", "sandbox").strip().lower()
+IS_SANDBOX = (TRADIER_ENV == "sandbox")
+TRADIER_BASE_URL = (
+    "https://sandbox.tradier.com/v1"
+    if IS_SANDBOX
+    else "https://api.tradier.com/v1"
+)
+# Optional hybrid market-data endpoint (read-only /markets/* GETs; defaults to TRADIER_BASE_URL)
+TRADIER_DATA_BASE_URL = os.getenv("TRADIER_DATA_BASE_URL", "").strip().rstrip("/") or TRADIER_BASE_URL
 
 # Account & Risk Guardrails ($5,000 baseline)
 STARTING_CAPITAL = 5000.00
@@ -9,7 +24,7 @@ MAX_RISK_PER_TRADE = 405.00       # Max risk per 1-lot spread (<= $405 on up to 
 SPREAD_WIDTH_MIN = 2.00           # Minimum protective put distance below short put ($2.00)
 SPREAD_WIDTH_MAX = 5.00           # Maximum / target protective put distance below short put ($5.00)
 MIN_CREDIT_PCT_OF_WIDTH = 0.15    # Require credit >= 15% of actual spread width
-MAX_SPREAD_BID_ASK = 0.25         # Skip spreads whose natural bid-ask width exceeds $0.25
+MAX_SPREAD_BID_ASK = 1.25 if IS_SANDBOX else 0.25  # Delayed-quote tolerance isolated to Sandbox
 
 # Entry Technical & Volatility Thresholds
 RSI_PERIOD = 14
@@ -25,7 +40,8 @@ MARKET_ATR_MULTIPLIER = 1.5
 
 # Exit Rules
 TAKE_PROFIT_PCT = 0.50            # Close at 50% of max profit
-STOP_LOSS_MULTIPLE = 2.0          # Close if spread cost reaches 2.0x initial credit (100% loss)
+STOP_LOSS_MULTIPLE = 2.0          # Close if spread mid-price reaches 2.0x initial credit (100% loss)
+STOP_LOSS_CONFIRM_SCANS = 2       # Require 2 consecutive scan confirmations before stop-loss exit
 TIME_STOP_DTE = 14                # Close any remaining position at 14 DTE
 
 # Execution & Walking Loop
