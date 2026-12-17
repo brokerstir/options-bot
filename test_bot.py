@@ -344,7 +344,7 @@ class TestTier2EntryCorrelationAndCooldown(unittest.TestCase):
                 "greeks": {"delta": -0.10, "mid_iv": 0.90},
             },
         ]
-        with self.assertLogs("BullPutBot", level="INFO") as cm:
+        with patch.object(config, "REQUIRE_SHORT_BELOW_SMA200", True), self.assertLogs("BullPutBot", level="INFO") as cm:
             res = b.select_bull_put_spread("XLF", spot_price=108.0, df_hist=df, sma_200=102.0)
         self.assertIsNone(res)
         self.assertTrue(any("strike <= SMA200" in line for line in cm.output))

@@ -44,3 +44,16 @@
 2026-12-16 14:36:36,271 [INFO] QQQ (Broad_Index): Skipping — Correlation group 'US_Tech_Growth' already at cap (1/1).
 2026-12-16 14:36:36,279 [INFO] XLF (Cyclicals_Value): Skipping — Spot $100.15 too close to SMA200 (< SMA200 $100.05 + 0.5x ATR $2.00 = $101.05, RSI=18.8).
 2026-12-16 14:36:36,279 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLF (RSI 18.8, $100.15/SMA200 $100.05)
+2026-12-17 07:50:33,183 [INFO] Environment guardrails OK: TRADIER_ENV=prod, IS_SANDBOX=True, MAX_SPREAD_BID_ASK=$0.25
+2026-12-17 07:50:33,184 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://api.tradier.com/v1, hybrid=True)
+2026-12-17 07:50:33,185 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://sandbox.tradier.com/v1, hybrid=False)
+2026-12-17 07:50:33,199 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-17 07:50:33,199 [INFO] XLV: Spread mid-price recovered ($0.80 < stop $1.20); resetting stop-loss breach counter.
+2026-12-17 07:50:33,199 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-17 07:50:33,199 [WARNING] XLV: Triggering STOP_LOSS (mid=$1.30, ask=$1.50, stop=$1.20, DTE=35). Canceling GTC TP TP1 and closing spread...
+2026-12-17 07:50:33,200 [WARNING] XLV: STOP_LOSS exit FILLED @ $1.32 debit. Realized P&L: $-72.00
+2026-12-17 07:50:33,204 [INFO] XLV: Submitted closing order ORD99 @ $1.30 debit (cap $1.75)
+2026-12-17 07:50:33,226 [INFO] Macro digest updated: systemic_halt=False, stressed_sectors=[], summary=calm
+2026-12-17 07:50:33,236 [INFO] QQQ (Broad_Index): Skipping — Correlation group 'US_Tech_Growth' already at cap (1/1).
+2026-12-17 07:50:33,246 [INFO] XLF (Cyclicals_Value): Skipping — Spot $100.15 too close to SMA200 (< SMA200 $100.05 + 0.5x ATR $2.00 = $101.05, RSI=18.8).
+2026-12-17 07:50:33,246 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLF (RSI 18.8, $100.15/SMA200 $100.05)

@@ -31,7 +31,7 @@ RSI_PERIOD = 14
 RSI_OVERSOLD_THRESHOLD = 38.0     # Trigger on healthy pullbacks in uptrends (Spot > SMA200)
 SMA200_ATR_BUFFER_MULT = 0.5      # Require Spot >= SMA200 + 0.5 * ATR14
 SMA200_SLOPE_LOOKBACK = 5         # Require SMA200_today >= SMA200_5d_ago
-REQUIRE_SHORT_BELOW_SMA200 = True # Filter candidate short puts to strike <= SMA200
+REQUIRE_SHORT_BELOW_SMA200 = False # Filter candidate short puts to strike <= SMA200
 MIN_IV_RANK = 45.0                # Require elevated option premiums (IVR >= 45)
 TARGET_DTE_MIN = 30
 TARGET_DTE_MAX = 45
