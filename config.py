@@ -28,7 +28,7 @@ MAX_SPREAD_BID_ASK = 1.25 if IS_SANDBOX else 0.25  # Delayed-quote tolerance iso
 
 # Entry Technical & Volatility Thresholds
 RSI_PERIOD = 14
-RSI_OVERSOLD_THRESHOLD = 38.0     # Trigger on healthy pullbacks in uptrends (Spot > SMA200)
+RSI_OVERSOLD_THRESHOLD = 42.0     # Trigger on healthy pullbacks in uptrends (Spot > SMA200)
 SMA200_ATR_BUFFER_MULT = 0.5      # Require Spot >= SMA200 + 0.5 * ATR14
 SMA200_SLOPE_LOOKBACK = 5         # Require SMA200_today >= SMA200_5d_ago
 REQUIRE_SHORT_BELOW_SMA200 = False # Filter candidate short puts to strike <= SMA200
@@ -38,7 +38,7 @@ TARGET_DTE_MAX = 45
 TARGET_SHORT_DELTA = -0.25        # ~75% probability of expiring OTM
 DELTA_TOLERANCE = 0.06            # Accept short puts between -0.19 and -0.31 delta
 
-# Market Circuit Breaker (Blocks entries if SPY or QQQ moves > 1.5x 14-day ATR)
+# Market Circuit Breaker (Blocks entries if SPY or QQQ drops > 1.5x 14-day ATR)
 MARKET_ATR_MULTIPLIER = 1.5
 
 # Exit Rules

@@ -906,10 +906,17 @@ class BullPutBot:
             df = self.get_daily_history(idx)
             if df.empty or not q:
                 continue
+            spot = safe_float(q.get("last"), 0.0)
+            prev_close = safe_float(q.get("prevclose"), 0.0)
+            if spot <= 0 or prev_close <= 0:
+                continue
             atr = compute_atr(df, 14)
-            intraday_move = abs(safe_float(q.get("last")) - safe_float(q.get("prevclose")))
-            if atr > 0 and intraday_move > (config.MARKET_ATR_MULTIPLIER * atr):
-                log.warning(f"Market circuit breaker tripped: {idx} moved ${intraday_move:.2f} (> 1.5x ATR ${atr:.2f})")
+            intraday_move = spot - prev_close
+            if atr > 0 and intraday_move < -(config.MARKET_ATR_MULTIPLIER * atr):
+                log.warning(
+                    f"Market circuit breaker tripped: {idx} dropped ${abs(intraday_move):.2f} "
+                    f"(> {config.MARKET_ATR_MULTIPLIER}x ATR ${atr:.2f})"
+                )
                 return True
         return False
 
@@ -917,8 +924,17 @@ class BullPutBot:
     # Candidate selection
     # --------------------------------------------------------------------------
     def select_bull_put_spread(
-        self, symbol: str, spot_price: float, df_hist: pd.DataFrame, sma_200: float | None = None
+        self,
+        symbol: str,
+        spot_price: float,
+        df_hist: pd.DataFrame,
+        sma_200: float | None = None,
+        funnel: dict[str, int] | None = None,
     ):
+        def _bump(gate: str):
+            if funnel is not None:
+                funnel[gate] = funnel.get(gate, 0) + 1
+
         expirations = self.tradier.get_expirations(symbol)
         today = today_et()
         valid_exps = []
@@ -927,6 +943,7 @@ class BullPutBot:
             if config.TARGET_DTE_MIN <= dte <= config.TARGET_DTE_MAX:
                 valid_exps.append((abs(dte - 37), exp_str))
         if not valid_exps:
+            _bump("no_chain")
             log.info(
                 f"{symbol}: Skipping — No expirations in {config.TARGET_DTE_MIN}-{config.TARGET_DTE_MAX} DTE window "
                 f"(available: {len(expirations)})."
@@ -937,6 +954,7 @@ class BullPutBot:
         chain = self.tradier.get_option_chain(symbol, target_exp)
         puts = [o for o in chain if o.get("option_type") == "put" and o.get("greeks")]
         if not puts:
+            _bump("no_chain")
             log.info(f"{symbol}: Skipping — Empty put option chain or missing greeks for {target_exp}.")
             return None
 
@@ -944,6 +962,7 @@ class BullPutBot:
         atm_iv = safe_float(atm_put["greeks"].get("mid_iv"), 0.0)
         ivr = compute_iv_rank(df_hist, atm_iv)
         if ivr < config.MIN_IV_RANK:
+            _bump("ivr_low")
             log.info(
                 f"{symbol}: Skipping — IV Rank {ivr:.1f} < {config.MIN_IV_RANK} "
                 f"(ATM IV={atm_iv:.3f}, exp={target_exp})."
@@ -959,6 +978,7 @@ class BullPutBot:
             if abs(delta - config.TARGET_SHORT_DELTA) <= config.DELTA_TOLERANCE:
                 short_candidates.append((abs(delta - config.TARGET_SHORT_DELTA), p))
         if not short_candidates:
+            _bump("delta_miss")
             deltas = [safe_float(p["greeks"].get("delta"), 0.0) for p in puts]
             nearest_d = min(deltas, key=lambda d: abs(d - config.TARGET_SHORT_DELTA)) if deltas else 0.0
             sma_note = (
@@ -982,6 +1002,7 @@ class BullPutBot:
             if config.SPREAD_WIDTH_MIN <= width <= config.SPREAD_WIDTH_MAX:
                 long_candidates.append((width, p))
         if not long_candidates:
+            _bump("no_width")
             log.info(
                 f"{symbol}: Skipping — No protective long put ${config.SPREAD_WIDTH_MIN:.2f}-${config.SPREAD_WIDTH_MAX:.2f} "
                 f"below short strike ${short_strike:.2f} on {target_exp}."
@@ -990,6 +1011,7 @@ class BullPutBot:
 
         # Try protective strikes from widest to narrowest within [$2.00, $5.00]
         widest_diag = None
+        widest_fail_gate = None
         for actual_width, long_put in sorted(long_candidates, key=lambda x: x[0], reverse=True):
             long_strike = safe_float(long_put["strike"])
             spread_bid = safe_float(short_put.get("bid")) - safe_float(long_put.get("ask"))
@@ -1019,6 +1041,12 @@ class BullPutBot:
                 }
 
             if widest_diag is None:
+                if spread_ba_width > config.MAX_SPREAD_BID_ASK:
+                    widest_fail_gate = "liquidity"
+                elif mid_credit < min_credit_req:
+                    widest_fail_gate = "credit_low"
+                else:
+                    widest_fail_gate = "risk_high"
                 widest_diag = (
                     f"${short_strike:.2f}/${long_strike:.2f} width=${actual_width:.2f} on {target_exp}: "
                     f"ba=${spread_ba_width:.2f} (max ${config.MAX_SPREAD_BID_ASK:.2f}), "
@@ -1026,6 +1054,8 @@ class BullPutBot:
                     f"max_loss=${max_loss:.0f} (max ${config.MAX_RISK_PER_TRADE:.0f})"
                 )
 
+        if widest_fail_gate:
+            _bump(widest_fail_gate)
         log.info(
             f"{symbol}: Skipping — No spread across {len(long_candidates)} width(s) passed filters "
             f"(widest {widest_diag})."
@@ -1346,6 +1376,28 @@ class BullPutBot:
     # --------------------------------------------------------------------------
     # Entry scanning
     # --------------------------------------------------------------------------
+    @staticmethod
+    def format_scan_funnel(funnel: dict[str, int]) -> str:
+        core_keys = [
+            "below_sma200",
+            "near_sma200",
+            "falling_sma200",
+            "rsi_high",
+            "ivr_low",
+            "delta_miss",
+            "credit_low",
+            "liquidity",
+            "risk_high",
+            "ai_veto",
+            "filled",
+        ]
+        extra_keys = ["active_or_cap", "no_data", "no_chain", "no_width", "unfilled"]
+        parts = [f"{k}={funnel.get(k, 0)}" for k in core_keys]
+        for k in extra_keys:
+            if funnel.get(k, 0) > 0:
+                parts.append(f"{k}={funnel[k]}")
+        return ", ".join(parts)
+
     def scan_for_entries(self):
         self.scan_count += 1
         active = self.db.get_active_spreads()
@@ -1370,14 +1422,34 @@ class BullPutBot:
         lowest_rsi_list = []
         qualified_candidates = []
         slope_lookback = max(1, int(config.SMA200_SLOPE_LOOKBACK))
+        funnel: dict[str, int] = {
+            "active_or_cap": 0,
+            "no_data": 0,
+            "below_sma200": 0,
+            "near_sma200": 0,
+            "falling_sma200": 0,
+            "rsi_high": 0,
+            "no_chain": 0,
+            "ivr_low": 0,
+            "delta_miss": 0,
+            "no_width": 0,
+            "liquidity": 0,
+            "credit_low": 0,
+            "risk_high": 0,
+            "ai_veto": 0,
+            "unfilled": 0,
+            "filled": 0,
+        }
 
         # Stage 1: Evaluate all technical & option-chain candidates before ranking
         for sym in config.ALL_TICKERS:
             sector = config.TICKER_TO_SECTOR[sym]
             corr_group = config.CORRELATION_GROUPS.get(sym, sector)
             if sym in active_symbols or sector in active_sectors:
+                funnel["active_or_cap"] += 1
                 continue
             if active_corr_counts.get(corr_group, 0) >= config.MAX_OPEN_PER_CORRELATION_GROUP:
+                funnel["active_or_cap"] += 1
                 log.info(
                     f"{sym} ({sector}): Skipping — Correlation group '{corr_group}' already at cap "
                     f"({active_corr_counts[corr_group]}/{config.MAX_OPEN_PER_CORRELATION_GROUP})."
@@ -1387,10 +1459,12 @@ class BullPutBot:
             q = quotes.get(sym, {})
             spot = safe_float(q.get("last"), 0.0)
             if spot <= 0:
+                funnel["no_data"] += 1
                 continue
 
             df = self.get_daily_history(sym)
             if len(df) < 199:
+                funnel["no_data"] += 1
                 continue
 
             # Append today's live price as the latest close so RSI/SMA200 reflect intraday moves
@@ -1405,12 +1479,15 @@ class BullPutBot:
             rsi = compute_rsi(live_closes, config.RSI_PERIOD)
             lowest_rsi_list.append((rsi, sym, spot, sma_200))
 
-            if rsi > config.RSI_OVERSOLD_THRESHOLD:
+            # Check primary trend regime gates first so funnel attribution reflects structural regime clearly
+            if spot < sma_200:
+                funnel["below_sma200"] += 1
                 continue
 
             min_spot = sma_200 + (config.SMA200_ATR_BUFFER_MULT * atr14)
             if spot < min_spot:
-                if spot >= sma_200:
+                funnel["near_sma200"] += 1
+                if rsi <= config.RSI_OVERSOLD_THRESHOLD:
                     log.info(
                         f"{sym} ({sector}): Skipping — Spot ${spot:.2f} too close to SMA200 "
                         f"(< SMA200 ${sma_200:.2f} + {config.SMA200_ATR_BUFFER_MULT}x ATR ${atr14:.2f} = ${min_spot:.2f}, RSI={rsi:.1f})."
@@ -1418,10 +1495,16 @@ class BullPutBot:
                 continue
 
             if sma_200_prev is not None and sma_200 < sma_200_prev:
-                log.info(
-                    f"{sym} ({sector}): Skipping — Falling SMA200 "
-                    f"(${sma_200:.2f} < ${sma_200_prev:.2f} {slope_lookback}d ago, RSI={rsi:.1f})."
-                )
+                funnel["falling_sma200"] += 1
+                if rsi <= config.RSI_OVERSOLD_THRESHOLD:
+                    log.info(
+                        f"{sym} ({sector}): Skipping — Falling SMA200 "
+                        f"(${sma_200:.2f} < ${sma_200_prev:.2f} {slope_lookback}d ago, RSI={rsi:.1f})."
+                    )
+                continue
+
+            if rsi > config.RSI_OVERSOLD_THRESHOLD:
+                funnel["rsi_high"] += 1
                 continue
 
             log.info(
@@ -1429,7 +1512,7 @@ class BullPutBot:
                 f"(>= SMA200+ATR ${min_spot:.2f}, SMA200=${sma_200:.2f}), RSI={rsi:.1f}"
             )
 
-            candidate = self.select_bull_put_spread(sym, spot, df, sma_200=sma_200)
+            candidate = self.select_bull_put_spread(sym, spot, df, sma_200=sma_200, funnel=funnel)
             if not candidate:
                 continue
 
@@ -1446,8 +1529,10 @@ class BullPutBot:
             if entries_today >= config.MAX_NEW_ENTRIES_PER_DAY:
                 break
             if sym in active_symbols or sector in active_sectors:
+                funnel["active_or_cap"] += 1
                 continue
             if active_corr_counts.get(corr_group, 0) >= config.MAX_OPEN_PER_CORRELATION_GROUP:
+                funnel["active_or_cap"] += 1
                 log.info(
                     f"{sym} ({sector}): Skipping — Correlation group '{corr_group}' already at cap "
                     f"({active_corr_counts[corr_group]}/{config.MAX_OPEN_PER_CORRELATION_GROUP})."
@@ -1457,6 +1542,7 @@ class BullPutBot:
             short_strike = safe_float(candidate["short_put"]["strike"])
             cached_rejection = self.db.get_cached_setup_rejection(sym, short_strike)
             if cached_rejection is not None:
+                funnel["ai_veto"] += 1
                 log.info(
                     f"{sym}: Skipping — Setup @ ${short_strike:.2f} short strike already rejected today ({cached_rejection})"
                 )
@@ -1464,6 +1550,7 @@ class BullPutBot:
 
             veto, news_reason = self.ai.should_veto_news(sym, sector)
             if veto:
+                funnel["ai_veto"] += 1
                 log.info(f"{sym}: Gemini NEWS VETO — {news_reason}")
                 self.db.log_journal(
                     "VETO_NEWS", sym, sector, candidate["expiration"],
@@ -1473,6 +1560,7 @@ class BullPutBot:
 
             approved, review_reason = self.ai.review_trade_setup(candidate, spot, sma_200, rsi)
             if not approved:
+                funnel["ai_veto"] += 1
                 log.info(f"{sym}: Gemini SETUP REJECTED — {review_reason}")
                 self.db.log_journal(
                     "VETO_SETUP", sym, sector, candidate["expiration"],
@@ -1485,6 +1573,7 @@ class BullPutBot:
             fill_credit = self.walk_and_fill_spread(candidate)
 
             if fill_credit:
+                funnel["filled"] += 1
                 short_symbol = candidate["short_put"]["symbol"]
                 long_symbol = candidate["long_put"]["symbol"]
                 # Persist the position BEFORE placing the TP so it can never be orphaned from state
@@ -1514,12 +1603,19 @@ class BullPutBot:
                 active_sectors.add(sector)
                 active_corr_counts[corr_group] = active_corr_counts.get(corr_group, 0) + 1
                 entries_today += 1
+            else:
+                funnel["unfilled"] += 1
 
-        # Every 5 scans (~15 mins), log top 5 most oversold tickers so you know the scanner is healthy
-        if self.scan_count % 5 == 1 and lowest_rsi_list:
-            top5 = sorted(lowest_rsi_list)[:5]
-            summary = ", ".join([f"{s} (RSI {r:.1f}, ${p:.2f}/SMA200 ${m:.2f})" for r, s, p, m in top5])
-            log.info(f"Heartbeat Watchlist Top-5 Lowest RSI (live): {summary}")
+        # Every 5 scans (~15 mins) — or whenever candidates reached Stage 2 — log watchlist heartbeat & funnel breakdown
+        if self.scan_count % 5 == 1 or qualified_candidates:
+            if lowest_rsi_list:
+                top5 = sorted(lowest_rsi_list)[:5]
+                summary = ", ".join([f"{s} (RSI {r:.1f}, ${p:.2f}/SMA200 ${m:.2f})" for r, s, p, m in top5])
+                log.info(f"Heartbeat Watchlist Top-5 Lowest RSI (live): {summary}")
+            log.info(
+                f"Heartbeat Scan Funnel ({len(config.ALL_TICKERS)} ETFs): "
+                f"{self.format_scan_funnel(funnel)}"
+            )
 
     def run(self):
         log.info("Starting BullPutBot loop...")

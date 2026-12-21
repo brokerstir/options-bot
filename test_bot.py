@@ -402,5 +402,174 @@ class TestTier2EntryCorrelationAndCooldown(unittest.TestCase):
             self.assertEqual(mock_query.call_count, 1)
 
 
+class TestDirectionalCircuitBreakerAndFunnel(unittest.TestCase):
+    def _make_history_df(self, closes, atr_range=10.0):
+        return pd.DataFrame({
+            "open": closes,
+            "high": [c + atr_range / 2.0 for c in closes],
+            "low": [c - atr_range / 2.0 for c in closes],
+            "close": closes,
+            "volume": [1_000_000] * len(closes),
+        })
+
+    def _make_bot(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db_path = os.path.join(tmpdir.name, "cb.db")
+        journal_path = os.path.join(tmpdir.name, "journal.csv")
+
+        p_journal = patch.object(bot, "JOURNAL_FILE", journal_path)
+        p_journal.start()
+        self.addCleanup(p_journal.stop)
+
+        b = bot.BullPutBot.__new__(bot.BullPutBot)
+        b.db = bot.StateDB(db_path=db_path)
+        b.tradier = MagicMock()
+        b.ai = MagicMock()
+        b.scan_count = 0
+        b.history_cache = {}
+        b.stop_breach_counts = {}
+        return b
+
+    def test_spy_plus_3pct_rally_does_not_trip_circuit_breaker(self):
+        b = self._make_bot()
+        # ATR14 = 10.0 -> 1.5x ATR = $15.00. SPY +3% rally (+$21.00 on $700) must NOT trip breaker.
+        df_spy = self._make_history_df([700.0] * 30, atr_range=10.0)
+        df_qqq = self._make_history_df([650.0] * 30, atr_range=12.0)
+        b.tradier.get_quotes.return_value = {
+            "SPY": {"last": 721.0, "prevclose": 700.0},
+            "QQQ": {"last": 669.5, "prevclose": 650.0},
+        }
+        b.get_daily_history = MagicMock(side_effect=lambda sym: df_spy if sym == "SPY" else df_qqq)
+
+        self.assertFalse(b.market_circuit_breaker_tripped())
+
+    def test_spy_minus_3pct_selloff_trips_circuit_breaker(self):
+        b = self._make_bot()
+        # ATR14 = 10.0 -> 1.5x ATR = $15.00. SPY -3% selloff (-$21.00 on $700) MUST trip breaker.
+        df_spy = self._make_history_df([700.0] * 30, atr_range=10.0)
+        df_qqq = self._make_history_df([650.0] * 30, atr_range=12.0)
+        b.tradier.get_quotes.return_value = {
+            "SPY": {"last": 679.0, "prevclose": 700.0},
+            "QQQ": {"last": 648.0, "prevclose": 650.0},
+        }
+        b.get_daily_history = MagicMock(side_effect=lambda sym: df_spy if sym == "SPY" else df_qqq)
+
+        with self.assertLogs("BullPutBot", level="WARNING") as cm:
+            self.assertTrue(b.market_circuit_breaker_tripped())
+        self.assertTrue(any("SPY dropped $21.00" in line for line in cm.output))
+
+    def test_config_tuning_and_preserved_guardrails(self):
+        self.assertEqual(config.RSI_OVERSOLD_THRESHOLD, 42.0)
+        self.assertFalse(config.REQUIRE_SHORT_BELOW_SMA200)
+        self.assertEqual(config.MAX_RISK_PER_TRADE, 405.00)
+        self.assertEqual(config.MAX_NEW_ENTRIES_PER_DAY, 1)
+        self.assertEqual(config.STOP_LOSS_CONFIRM_SCANS, 2)
+        self.assertEqual(config.TIME_STOP_DTE, 21)
+        self.assertEqual(config.CORRELATION_GROUPS.get("QQQ"), "US_Tech_Growth")
+        self.assertEqual(config.CORRELATION_GROUPS.get("SMH"), "US_Tech_Growth")
+
+    def test_funnel_summary_logging_reports_all_gates_cleanly(self):
+        b = self._make_bot()
+        b.market_circuit_breaker_tripped = MagicMock(return_value=False)
+
+        # 1. SPY: below SMA200 (spot 90 vs ~100)
+        df_below = self._make_history_df([100.0] * 210, atr_range=1.0)
+        # 2. XLY: above SMA200+ATR, but falling SMA200 (early bars high 120, later bars 100, spot 110)
+        closes_falling = [130.0] * 10 + [100.0] * 200
+        df_falling = self._make_history_df(closes_falling, atr_range=1.0)
+        # 3. XLF: rising SMA200, above SMA200+ATR, high RSI (> 42) with realistic alternating moves
+        closes_high_rsi = [90.0 + 0.1 * i + (0.3 if i % 2 == 0 else -0.1) for i in range(210)]
+        df_high_rsi = self._make_history_df(closes_high_rsi, atr_range=1.0)
+        # 4. XLV: rising SMA200, above SMA200+ATR, oversold RSI (<= 42), passes chain -> AI news veto
+        closes_oversold = [100.0 + 0.2 * i for i in range(200)] + [142.0, 140.0, 138.0, 136.0, 135.0, 134.0, 133.0, 132.5, 132.0, 131.5]
+        df_oversold = self._make_history_df(closes_oversold, atr_range=1.0)
+
+        hist_map = {
+            "SPY": df_below,
+            "XLY": df_falling,
+            "XLF": df_high_rsi,
+            "XLV": df_oversold,
+        }
+        b.get_daily_history = MagicMock(side_effect=lambda sym: hist_map[sym])
+        b.tradier.get_quotes.return_value = {
+            "SPY": {"last": 90.0},
+            "XLY": {"last": 105.0},
+            "XLF": {"last": 115.0},
+            "XLV": {"last": 131.0},
+        }
+        fake_candidate = {
+            "symbol": "XLV",
+            "expiration": "2027-01-22",
+            "short_put": {"symbol": "XLV270122P00125000", "strike": 125.0, "greeks": {"delta": -0.25}},
+            "long_put": {"symbol": "XLV270122P00120000", "strike": 120.0},
+            "spread_width": 5.0,
+            "mid_credit": 1.00,
+            "ivr": 55.0,
+        }
+        b.select_bull_put_spread = MagicMock(return_value=fake_candidate)
+        b.ai.should_veto_news.return_value = (True, "Macro halt test")
+
+        with patch.object(config, "ALL_TICKERS", ["SPY", "XLY", "XLF", "XLV"]), self.assertLogs("BullPutBot", level="INFO") as cm:
+            b.scan_for_entries()
+
+        funnel_lines = [line for line in cm.output if "Heartbeat Scan Funnel" in line]
+        self.assertEqual(len(funnel_lines), 1)
+        funnel_line = funnel_lines[0]
+        self.assertIn("below_sma200=1", funnel_line)
+        self.assertIn("falling_sma200=1", funnel_line)
+        self.assertIn("rsi_high=1", funnel_line)
+        self.assertIn("ivr_low=0", funnel_line)
+        self.assertIn("delta_miss=0", funnel_line)
+        self.assertIn("credit_low=0", funnel_line)
+        self.assertIn("liquidity=0", funnel_line)
+        self.assertIn("ai_veto=1", funnel_line)
+        self.assertIn("filled=0", funnel_line)
+
+    def test_select_bull_put_spread_populates_option_chain_funnel_gates(self):
+        b = self._make_bot()
+        exp_str = (bot.today_et() + timedelta(days=37)).strftime("%Y-%m-%d")
+        b.tradier.get_expirations.return_value = [exp_str]
+
+        # Varying vol history so hv_min < hv_max
+        closes = [100.0 + (0.5 if i % 2 == 0 else -0.5) for i in range(120)] + [
+            100.0 + (2.5 if i % 2 == 0 else -2.5) for i in range(100)
+        ]
+        df = self._make_history_df(closes, atr_range=1.0)
+        funnel = {}
+
+        # 1. Low IVR (mid_iv very low) -> ivr_low
+        b.tradier.get_option_chain.return_value = [
+            {"symbol": "XLF_P1", "option_type": "put", "strike": 100.0, "bid": 1.0, "ask": 1.1, "greeks": {"delta": -0.25, "mid_iv": 0.05}},
+        ]
+        self.assertIsNone(b.select_bull_put_spread("XLF", 100.0, df, sma_200=95.0, funnel=funnel))
+
+        # 2. Delta miss -> delta_miss
+        b.tradier.get_option_chain.return_value = [
+            {"symbol": "XLF_P1", "option_type": "put", "strike": 100.0, "bid": 1.0, "ask": 1.1, "greeks": {"delta": -0.50, "mid_iv": 0.90}},
+        ]
+        self.assertIsNone(b.select_bull_put_spread("XLF", 100.0, df, sma_200=95.0, funnel=funnel))
+
+        # 3. Liquidity fail (spread_ba_width > MAX_SPREAD_BID_ASK) -> liquidity
+        b.tradier.get_option_chain.return_value = [
+            {"symbol": "XLF_S", "option_type": "put", "strike": 95.0, "bid": 1.00, "ask": 2.50, "greeks": {"delta": -0.25, "mid_iv": 0.90}},
+            {"symbol": "XLF_L", "option_type": "put", "strike": 90.0, "bid": 0.10, "ask": 1.00, "greeks": {"delta": -0.10, "mid_iv": 0.90}},
+        ]
+        self.assertIsNone(b.select_bull_put_spread("XLF", 100.0, df, sma_200=95.0, funnel=funnel))
+
+        # 4. Credit too low (tight bid-ask, mid_credit < 15% of $5 = $0.75) -> credit_low
+        b.tradier.get_option_chain.return_value = [
+            {"symbol": "XLF_S", "option_type": "put", "strike": 95.0, "bid": 0.50, "ask": 0.60, "greeks": {"delta": -0.25, "mid_iv": 0.90}},
+            {"symbol": "XLF_L", "option_type": "put", "strike": 90.0, "bid": 0.10, "ask": 0.20, "greeks": {"delta": -0.10, "mid_iv": 0.90}},
+        ]
+        self.assertIsNone(b.select_bull_put_spread("XLF", 100.0, df, sma_200=95.0, funnel=funnel))
+
+        formatted = bot.BullPutBot.format_scan_funnel(funnel)
+        self.assertIn("ivr_low=1", formatted)
+        self.assertIn("delta_miss=1", formatted)
+        self.assertIn("liquidity=1", formatted)
+        self.assertIn("credit_low=1", formatted)
+
+
 if __name__ == "__main__":
     unittest.main()
