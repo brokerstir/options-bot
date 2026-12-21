@@ -91,3 +91,22 @@
 2026-12-21 14:10:05,032 [INFO] XLF (Cyclicals_Value): Skipping — Spot $100.15 too close to SMA200 (< SMA200 $100.05 + 0.5x ATR $2.00 = $101.05, RSI=18.8).
 2026-12-21 14:10:05,032 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLF (RSI 18.8, $100.15/SMA200 $100.05)
 2026-12-21 14:10:05,032 [INFO] Heartbeat Scan Funnel (1 ETFs): below_sma200=0, near_sma200=1, falling_sma200=0, rsi_high=0, ivr_low=0, delta_miss=0, credit_low=0, liquidity=0, risk_high=0, ai_veto=0, filled=0
+2026-12-21 14:25:59,745 [INFO] XLF: Skipping — IV Rank 0.0 < 30.0 (ATM IV=0.050, exp=2027-01-27).
+2026-12-21 14:25:59,745 [INFO] XLF: Skipping — No short put within delta -0.25 ± 0.06 on 2027-01-27 (nearest delta=-0.500).
+2026-12-21 14:25:59,746 [INFO] XLF: Skipping — No spread across 1 width(s) passed filters (widest $95.00/$90.00 width=$5.00 on 2027-01-27: ba=$2.40 (max $1.25), credit=$1.20 (min $0.75), max_loss=$380 (max $405)).
+2026-12-21 14:25:59,746 [INFO] XLF: Skipping — No spread across 1 width(s) passed filters (widest $95.00/$90.00 width=$5.00 on 2027-01-27: ba=$0.20 (max $1.25), credit=$0.40 (min $0.75), max_loss=$460 (max $405)).
+2026-12-21 14:25:59,754 [INFO] Environment guardrails OK: TRADIER_ENV=prod, IS_SANDBOX=True, MAX_SPREAD_BID_ASK=$0.25
+2026-12-21 14:25:59,754 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://api.tradier.com/v1, hybrid=True)
+2026-12-21 14:25:59,756 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://sandbox.tradier.com/v1, hybrid=False)
+2026-12-21 14:25:59,759 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-21 14:25:59,760 [INFO] XLV: Spread mid-price recovered ($0.80 < stop $1.20); resetting stop-loss breach counter.
+2026-12-21 14:25:59,760 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-21 14:25:59,760 [WARNING] XLV: Triggering STOP_LOSS (mid=$1.30, ask=$1.50, stop=$1.20, DTE=35). Canceling GTC TP TP1 and closing spread...
+2026-12-21 14:25:59,760 [WARNING] XLV: STOP_LOSS exit FILLED @ $1.32 debit. Realized P&L: $-72.00
+2026-12-21 14:25:59,764 [INFO] XLV: Submitted closing order ORD99 @ $1.30 debit (cap $1.75)
+2026-12-21 14:25:59,795 [INFO] Macro digest updated: systemic_halt=False, stressed_sectors=[], summary=calm
+2026-12-21 14:25:59,804 [INFO] QQQ (Broad_Index): Skipping — Correlation group 'US_Tech_Growth' already at cap (1/1).
+2026-12-21 14:25:59,804 [INFO] Heartbeat Scan Funnel (1 ETFs): below_sma200=0, near_sma200=0, falling_sma200=0, rsi_high=0, ivr_low=0, delta_miss=0, credit_low=0, liquidity=0, risk_high=0, ai_veto=0, filled=0, active_or_cap=1
+2026-12-21 14:25:59,811 [INFO] XLF (Cyclicals_Value): Skipping — Spot $100.15 too close to SMA200 (< SMA200 $100.05 + 0.5x ATR $2.00 = $101.05, RSI=18.8).
+2026-12-21 14:25:59,811 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLF (RSI 18.8, $100.15/SMA200 $100.05)
+2026-12-21 14:25:59,811 [INFO] Heartbeat Scan Funnel (1 ETFs): below_sma200=0, near_sma200=1, falling_sma200=0, rsi_high=0, ivr_low=0, delta_miss=0, credit_low=0, liquidity=0, risk_high=0, ai_veto=0, filled=0

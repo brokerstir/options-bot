@@ -571,5 +571,171 @@ class TestDirectionalCircuitBreakerAndFunnel(unittest.TestCase):
         self.assertIn("credit_low=1", formatted)
 
 
+class TestPhase3UpgradesAndBearCallShadow(unittest.TestCase):
+    def _make_history_df(self, closes, atr_range=1.0):
+        return pd.DataFrame({
+            "open": closes,
+            "high": [c + atr_range / 2.0 for c in closes],
+            "low": [c - atr_range / 2.0 for c in closes],
+            "close": closes,
+            "volume": [1_000_000] * len(closes),
+        })
+
+    def _make_bot(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db_path = os.path.join(tmpdir.name, "p3.db")
+        journal_path = os.path.join(tmpdir.name, "journal.csv")
+
+        p_journal = patch.object(bot, "JOURNAL_FILE", journal_path)
+        p_journal.start()
+        self.addCleanup(p_journal.stop)
+
+        b = bot.BullPutBot.__new__(bot.BullPutBot)
+        b.db = bot.StateDB(db_path=db_path)
+        b.tradier = MagicMock()
+        b.ai = MagicMock()
+        b.scan_count = 0
+        b.history_cache = {}
+        b.stop_breach_counts = {}
+        b.shadow_logged_today = set()
+        return b, journal_path
+
+    def test_ivr_percentile_resistant_to_single_hv_spike(self):
+        # 200 calm days (~15% HV) + 25 extreme shock days (~100% HV) + 30 calm days (~15% HV).
+        # Under old min/max formula, ATM IV of 0.30 scored ~17 (< 45).
+        # Under 252-day HV percentile, ATM IV of 0.30 is above ~80% of days -> IVR >= 70.
+        closes = [100.0]
+        for i in range(1, 200):
+            closes.append(closes[-1] * (1.007 if i % 2 == 0 else 0.993))
+        for i in range(25):
+            closes.append(closes[-1] * (1.06 if i % 2 == 0 else 0.94))
+        for i in range(30):
+            closes.append(closes[-1] * (1.007 if i % 2 == 0 else 0.993))
+        df = self._make_history_df(closes)
+        ivr = bot.compute_iv_rank(df, 0.30)
+        self.assertGreaterEqual(ivr, 70.0)
+
+    def test_expanded_watchlist_and_config_integrity(self):
+        self.assertEqual(len(config.ALL_TICKERS), 26)
+        self.assertEqual(config.MIN_IV_RANK, 30.0)
+        self.assertTrue(config.BEAR_CALL_SHADOW_ENABLED)
+        self.assertEqual(config.BEAR_CALL_RSI_OVERBOUGHT, 58.0)
+        self.assertEqual(config.CORRELATION_GROUPS.get("XLC"), "US_Tech_Growth")
+        for sym in config.ALL_TICKERS:
+            self.assertIn(sym, config.TICKER_NEWS_QUERY, f"Missing TICKER_NEWS_QUERY for {sym}")
+
+    def test_stressed_sector_does_not_persist_full_day_ai_veto(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = bot.StateDB(db_path=os.path.join(tmpdir.name, "macro.db"))
+
+        analyst = bot.GeminiRiskAnalyst.__new__(bot.GeminiRiskAnalyst)
+        analyst.db = db
+        analyst.news_key = "k"
+        analyst.model = "gemini-test"
+        analyst.gemini = MagicMock()
+
+        stressed = bot.MacroRiskDigest(
+            systemic_halt=False,
+            stressed_sectors=["Semiconductors"],
+            summary="Chip headline stress",
+        )
+        with patch.object(analyst, "get_macro_risk_digest", return_value=stressed):
+            veto, reason = analyst.should_veto_news("SMH", "Semiconductors")
+        self.assertTrue(veto)
+        self.assertIn("Sector stress", reason)
+        # Must NOT have persisted a full-day veto in ai_vetoes
+        self.assertIsNone(db.get_cached_veto("SMH"))
+
+    def test_review_trade_setup_prompt_no_hardcoded_4pct_cushion(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = bot.StateDB(db_path=os.path.join(tmpdir.name, "rev.db"))
+
+        analyst = bot.GeminiRiskAnalyst.__new__(bot.GeminiRiskAnalyst)
+        analyst.db = db
+        analyst.model = "gemini-test"
+        analyst.gemini = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.text = '{"approve": true, "reason": "ok"}'
+        analyst.gemini.models.generate_content.return_value = mock_resp
+
+        candidate = {
+            "symbol": "XLF",
+            "expiration": "2027-01-22",
+            "short_put": {"strike": 53.0, "greeks": {"delta": -0.25}},
+            "long_put": {"strike": 50.0},
+            "spread_width": 3.0,
+            "mid_credit": 0.50,
+            "ivr": 55.0,
+        }
+        approved, _ = analyst.review_trade_setup(candidate, spot=55.0, sma_200=54.0, rsi=39.0)
+        self.assertTrue(approved)
+        prompt = analyst.gemini.models.generate_content.call_args[1]["contents"]
+        self.assertNotIn("(>=4%)", prompt)
+        self.assertIn("low-IV ETFs", prompt)
+        self.assertIn("15% of width", prompt)
+
+    def test_bear_rally_breaker_blocks_plus_3pct_and_allows_minus_3pct(self):
+        b, _ = self._make_bot()
+        df_spy = self._make_history_df([700.0] * 30, atr_range=10.0)
+        b.get_daily_history = MagicMock(return_value=df_spy)
+
+        # +3% SPY rally (+$21 > 1.5x $10 ATR) trips bear rally breaker
+        rally_quotes = {"SPY": {"last": 721.0, "prevclose": 700.0}}
+        with self.assertLogs("BullPutBot", level="WARNING") as cm:
+            self.assertTrue(b.bear_rally_circuit_breaker_tripped(quotes=rally_quotes))
+        self.assertTrue(any("rallied +$21.00" in line for line in cm.output))
+
+        # -3% SPY selloff (-$21) does NOT trip bear rally breaker
+        drop_quotes = {"SPY": {"last": 679.0, "prevclose": 700.0}}
+        self.assertFalse(b.bear_rally_circuit_breaker_tripped(quotes=drop_quotes))
+
+    def test_bear_call_shadow_mode_logs_deduped_signal_without_orders_or_ai_calls(self):
+        b, journal_path = self._make_bot()
+        b.market_circuit_breaker_tripped = MagicMock(return_value=False)
+
+        # Construct a confirmed downtrend below SMA200 with falling SMA200 and an overbought bounce (RSI >= 58):
+        # 200 days declining from 130 -> 100 (falling SMA200 ~110), then sharp 10-day bounce 90 -> 99 (still < SMA200 - 0.5*ATR)
+        closes = [130.0 - 0.2 * i + (0.6 if i % 2 == 0 else -0.6) for i in range(195)] + [
+            86.0, 87.5, 89.0, 90.5, 92.0, 93.5, 95.0, 96.5, 98.0, 99.0
+        ]
+        df_bear = self._make_history_df(closes, atr_range=1.5)
+        exp_str = (bot.today_et() + timedelta(days=37)).strftime("%Y-%m-%d")
+
+        b.get_daily_history = MagicMock(return_value=df_bear)
+        b.tradier.get_quotes.return_value = {
+            "IWM": {"last": 100.0, "prevclose": 99.0},
+            "SPY": {"last": 700.0, "prevclose": 700.0},
+        }
+        b.tradier.get_expirations.return_value = [exp_str]
+        b.tradier.get_option_chain.return_value = [
+            {"symbol": "IWM270127C00105000", "option_type": "call", "strike": 105.0, "bid": 1.30, "ask": 1.40, "greeks": {"delta": 0.25, "mid_iv": 0.45}},
+            {"symbol": "IWM270127C00110000", "option_type": "call", "strike": 110.0, "bid": 0.25, "ask": 0.35, "greeks": {"delta": 0.10, "mid_iv": 0.45}},
+        ]
+
+        with patch.object(config, "ALL_TICKERS", ["IWM"]), self.assertLogs("BullPutBot", level="INFO") as cm:
+            b.scan_for_entries()
+            # Run a second scan to confirm deduplication in trade_journal.csv
+            b.scan_for_entries()
+
+        # Verify shadow logging & funnel output
+        self.assertTrue(any("[SHADOW BEAR CALL] IWM" in line for line in cm.output))
+        self.assertTrue(any("Heartbeat Bear Call Shadow Funnel" in line and "shadow_signals=1" in line for line in cm.output))
+
+        # Strictly log-only guarantees: no orders, no active spreads, no AI/news calls, daily entry count stays 0
+        b.tradier.place_multileg_order.assert_not_called()
+        b.ai.should_veto_news.assert_not_called()
+        b.ai.review_trade_setup.assert_not_called()
+        self.assertEqual(b.db.get_active_spreads(), [])
+        self.assertEqual(b.db.count_entries_today(), 0)
+
+        # Journal has exactly 1 deduplicated SHADOW_BEAR_CALL entry
+        with open(journal_path, "r") as f:
+            rows = [line for line in f.read().splitlines() if "SHADOW_BEAR_CALL" in line]
+        self.assertEqual(len(rows), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
