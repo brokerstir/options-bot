@@ -737,5 +737,89 @@ class TestPhase3UpgradesAndBearCallShadow(unittest.TestCase):
         self.assertEqual(len(rows), 1)
 
 
+class TestTradierErrorLoggingAndOrderPayload(unittest.TestCase):
+    def test_post_logs_status_code_and_response_body_before_raising(self):
+        client = bot.TradierClient()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 400
+        mock_resp.text = "Invalid parameter, tag: contains invalid characters."
+        mock_resp.raise_for_status.side_effect = bot.requests.HTTPError("400 Client Error")
+
+        with patch("bot.requests.post", return_value=mock_resp), self.assertLogs("BullPutBot", level="ERROR") as cm:
+            with self.assertRaises(bot.requests.HTTPError):
+                client._post("/accounts/VA123/orders", {"class": "multileg"})
+
+        self.assertTrue(
+            any("HTTP 400" in line and "Invalid parameter, tag: contains invalid characters." in line for line in cm.output)
+        )
+
+    def test_place_multileg_order_default_and_sanitized_tags(self):
+        client = bot.TradierClient()
+        client.account_id = "VA123"
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"order": {"id": 99999, "status": "ok"}}
+
+        with patch("bot.requests.post", return_value=mock_resp) as mock_post:
+            oid = client.place_multileg_order(
+                underlying="XLP",
+                order_type="credit",
+                duration="day",
+                limit_price=0.60,
+                leg0_symbol="XLP270129P00086000",
+                leg0_side="sell_to_open",
+                leg1_symbol="XLP270129P00082000",
+                leg1_side="buy_to_open",
+                quantity=1,
+            )
+            self.assertEqual(oid, "99999")
+            payload = mock_post.call_args[1]["data"]
+            self.assertEqual(payload["tag"], "bullputbot")
+            self.assertNotIn("_", payload["tag"])
+
+            # Underscores passed explicitly are sanitized cleanly
+            client.place_multileg_order(
+                underlying="XLP",
+                order_type="debit",
+                duration="gtc",
+                limit_price=0.30,
+                leg0_symbol="XLP270129P00086000",
+                leg0_side="buy_to_close",
+                leg1_symbol="XLP270129P00082000",
+                leg1_side="sell_to_close",
+                quantity=1,
+                tag="legacy_bad_tag",
+            )
+            payload2 = mock_post.call_args[1]["data"]
+            self.assertEqual(payload2["tag"], "legacy-bad-tag")
+            self.assertNotIn("_", payload2["tag"])
+
+    def test_take_profit_and_risk_exit_use_valid_tradier_tags(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        b = bot.BullPutBot.__new__(bot.BullPutBot)
+        b.db = bot.StateDB(db_path=os.path.join(tmpdir.name, "tags.db"))
+        b.tradier = MagicMock()
+        b.tradier.place_multileg_order.return_value = "ORD1"
+        b._walk_limit_order = MagicMock(return_value=1.20)
+
+        b.place_take_profit("XLP", "XLP270129P00086000", "XLP270129P00082000", 0.60, 1)
+        tp_tag = b.tradier.place_multileg_order.call_args[1]["tag"]
+        self.assertRegex(tp_tag, r"^[A-Za-z0-9-]+$")
+        self.assertNotIn("_", tp_tag)
+
+        pos = {
+            "symbol": "XLP",
+            "short_symbol": "XLP270129P00086000",
+            "long_symbol": "XLP270129P00082000",
+            "spread_width": 4.0,
+            "quantity": 1,
+        }
+        b.walk_and_close_spread(pos, close_mid=1.20, close_ask=1.30)
+        exit_tag = b.tradier.place_multileg_order.call_args[1]["tag"]
+        self.assertRegex(exit_tag, r"^[A-Za-z0-9-]+$")
+        self.assertNotIn("_", exit_tag)
+
+
 if __name__ == "__main__":
     unittest.main()

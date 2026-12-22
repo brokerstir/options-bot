@@ -1,5 +1,6 @@
 # bot.py
 import os
+import re
 import csv
 import json
 import math
@@ -437,28 +438,51 @@ class TradierClient:
             f"(account={self.base_url}, market_data={self.data_base_url}, hybrid={self.hybrid_data_enabled})"
         )
 
+    def _raise_for_status(self, resp: requests.Response, method: str, path: str):
+        status = getattr(resp, "status_code", None)
+        logged = False
+        if isinstance(status, int) and not (200 <= status < 300):
+            body = (getattr(resp, "text", "") or "").strip()
+            log.error(f"Tradier API {method} {path} failed with HTTP {status}: {body[:1000]}")
+            logged = True
+        try:
+            resp.raise_for_status()
+        except requests.HTTPError:
+            if not logged:
+                body = (getattr(resp, "text", "") or "").strip()
+                log.error(f"Tradier API {method} {path} failed with HTTP {status}: {body[:1000]}")
+            raise
+
+    @staticmethod
+    def _sanitize_order_tag(tag: str | None) -> str:
+        """Tradier rejects underscores and special characters in `tag`; keep alphanumeric/hyphens only."""
+        if not tag:
+            return ""
+        cleaned = re.sub(r"[^A-Za-z0-9-]+", "-", str(tag)).strip("-")
+        return cleaned[:32]
+
     def _get(self, path: str, params: dict = None) -> dict:
         if path.startswith("/markets/"):
             base_url, headers = self.data_base_url, self.data_headers
         else:
             base_url, headers = self.base_url, self.headers
         resp = requests.get(f"{base_url}{path}", headers=headers, params=params, timeout=15)
-        resp.raise_for_status()
+        self._raise_for_status(resp, "GET", path)
         return resp.json()
 
     def _post(self, path: str, data: dict) -> dict:
         resp = requests.post(f"{self.base_url}{path}", headers=self.headers, data=data, timeout=15)
-        resp.raise_for_status()
+        self._raise_for_status(resp, "POST", path)
         return resp.json()
 
     def _put(self, path: str, data: dict) -> dict:
         resp = requests.put(f"{self.base_url}{path}", headers=self.headers, data=data, timeout=15)
-        resp.raise_for_status()
+        self._raise_for_status(resp, "PUT", path)
         return resp.json()
 
     def _delete(self, path: str) -> dict:
         resp = requests.delete(f"{self.base_url}{path}", headers=self.headers, timeout=15)
-        resp.raise_for_status()
+        self._raise_for_status(resp, "DELETE", path)
         return resp.json()
 
     def get_market_state(self) -> str:
@@ -520,7 +544,7 @@ class TradierClient:
         leg1_symbol: str,
         leg1_side: str,
         quantity: int = 1,
-        tag: str = "bull_put_bot"
+        tag: str = "bullputbot"
     ) -> str:
         payload = {
             "class": "multileg",
@@ -534,9 +558,13 @@ class TradierClient:
             "option_symbol[1]": leg1_symbol,
             "side[1]": leg1_side,
             "quantity[1]": str(quantity),
-            "tag": tag
         }
+        clean_tag = self._sanitize_order_tag(tag)
+        if clean_tag:
+            payload["tag"] = clean_tag
         res = self._post(f"/accounts/{self.account_id}/orders", payload)
+        if res.get("errors") and not (res.get("order") or {}).get("id"):
+            log.error(f"{underlying}: Tradier multileg order rejected with errors: {res.get('errors')}")
         return str((res.get("order") or {}).get("id", ""))
 
     def modify_order_price(self, order_id: str, order_type: str, duration: str, new_price: float):
@@ -1347,7 +1375,7 @@ class BullPutBot:
                 leg1_symbol=long_symbol,
                 leg1_side="sell_to_close",
                 quantity=quantity,
-                tag="take_profit_50pct"
+                tag="takeprofit50pct"
             )
         except Exception as e:
             log.error(f"{sym}: GTC take-profit placement failed ({e}); will retry next scan.")
@@ -1381,7 +1409,7 @@ class BullPutBot:
                 leg1_symbol=pos["long_symbol"],
                 leg1_side="sell_to_close",
                 quantity=pos["quantity"],
-                tag="risk_exit"
+                tag="riskexit"
             )
         except Exception as e:
             log.error(f"{sym}: Exit order submission failed: {e}")
