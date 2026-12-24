@@ -135,3 +135,51 @@
 2026-12-22 17:50:12,884 [INFO] XLP: Submitted closing order ORD1 @ $1.20 debit (cap $1.55)
 2026-12-22 17:50:13,489 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://sandbox.tradier.com/v1, hybrid=False)
 2026-12-22 17:50:39,147 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://sandbox.tradier.com/v1, hybrid=False)
+2026-12-24 12:39:05,709 [INFO] XLF: Skipping — IV Rank 0.0 < 20.0 (ATM IV=0.050, exp=2027-01-30).
+2026-12-24 12:39:05,709 [INFO] XLF: Skipping — No short put within delta -0.25 ± 0.06 on 2027-01-30 (nearest delta=-0.500).
+2026-12-24 12:39:05,710 [INFO] XLF: Skipping — No spread across candidate expirations/strikes passed filters (widest $95.00/$90.00 width=$5.00 on 2027-01-30: ba=$2.40 (max $1.25), credit=$1.20 (min $0.75), max_loss=$380 (max $405)).
+2026-12-24 12:39:05,710 [INFO] XLF: Skipping — No spread across candidate expirations/strikes passed filters (widest $95.00/$90.00 width=$5.00 on 2027-01-30: ba=$0.20 (max $1.25), credit=$0.40 (min $0.75), max_loss=$460 (max $405)).
+2026-12-24 12:39:05,718 [INFO] Environment guardrails OK: TRADIER_ENV=prod, IS_SANDBOX=True, MAX_SPREAD_BID_ASK=$0.25, MAX_SLIPPAGE_FROM_MID=$0.06
+2026-12-24 12:39:05,718 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://api.tradier.com/v1, hybrid=True)
+2026-12-24 12:39:05,723 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://sandbox.tradier.com/v1, hybrid=False)
+2026-12-24 12:39:05,727 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-24 12:39:05,727 [INFO] XLV: Spread mid-price recovered ($0.80 < stop $1.20); resetting stop-loss breach counter.
+2026-12-24 12:39:05,727 [WARNING] XLV: Stop-loss breach 1/2 (mid=$1.30, ask=$1.50, stop=$1.20); awaiting next scan confirmation.
+2026-12-24 12:39:05,727 [WARNING] XLV: Triggering STOP_LOSS (mid=$1.30, ask=$1.50, stop=$1.20, DTE=35). Canceling GTC TP TP1 and closing spread...
+2026-12-24 12:39:05,727 [WARNING] XLV: STOP_LOSS exit FILLED @ $1.32 debit. Realized P&L: $-72.00
+2026-12-24 12:39:05,731 [INFO] XLV: Submitted closing order ORD99 @ $1.30 debit (cap $1.75)
+2026-12-24 12:39:05,764 [INFO] Macro digest updated: systemic_halt=False, stressed_sectors=[], summary=calm
+2026-12-24 12:39:05,767 [ERROR] Gemini Macro Digest API error: 503 unavailable
+2026-12-24 12:39:05,771 [WARNING] XLP: Skipping exit valuation due to stale/zero leg quotes (short=1.40/1.60, long=0.00/0.00).
+2026-12-24 12:39:05,771 [WARNING] XLP: Skipping exit valuation due to stale/zero leg quotes (short=1.40/1.60, long=0.00/0.00).
+2026-12-24 12:39:05,775 [INFO] XLF: Candidate selected — 2027-02-04 $96.00/$91.00 (width=$5.00, mid=$1.05, ba=$0.20, IVR=100.0)
+2026-12-24 12:39:05,778 [INFO] XLP (Defensive_Equities): Oversold signal! Spot=$131.00 (>= SMA200+ATR $122.55, SMA200=$121.77), RSI=24.1
+2026-12-24 12:39:05,778 [INFO] XLP: Gemini NEWS VETO — Macro halt: bank contagion
+2026-12-24 12:39:05,778 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLP (RSI 24.1, $131.00/SMA200 $121.77)
+2026-12-24 12:39:05,778 [INFO] Heartbeat Scan Funnel (1 ETFs): below_sma200=0, near_sma200=0, falling_sma200=0, rsi_high=0, ivr_low=0, delta_miss=0, credit_low=0, liquidity=0, risk_high=0, ai_veto=1, filled=0
+2026-12-24 12:39:05,779 [INFO] XLP (Defensive_Equities): Oversold signal! Spot=$131.00 (>= SMA200+ATR $122.55, SMA200=$121.77), RSI=24.1
+2026-12-24 12:39:05,779 [INFO] XLP: Gemini NEWS VETO — Macro halt: bank contagion
+2026-12-24 12:39:05,779 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLP (RSI 24.1, $131.00/SMA200 $121.77)
+2026-12-24 12:39:05,779 [INFO] Heartbeat Scan Funnel (1 ETFs): below_sma200=0, near_sma200=0, falling_sma200=0, rsi_high=0, ivr_low=0, delta_miss=0, credit_low=0, liquidity=0, risk_high=0, ai_veto=1, filled=0
+2026-12-24 12:39:05,780 [INFO] XLP (Defensive_Equities): Oversold signal! Spot=$131.00 (>= SMA200+ATR $122.55, SMA200=$121.77), RSI=24.1
+2026-12-24 12:39:05,780 [INFO] XLP: Gemini NEWS VETO — Macro halt: bank contagion
+2026-12-24 12:39:05,780 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLP (RSI 24.1, $131.00/SMA200 $121.77)
+2026-12-24 12:39:05,780 [INFO] Heartbeat Scan Funnel (1 ETFs): below_sma200=0, near_sma200=0, falling_sma200=0, rsi_high=0, ivr_low=0, delta_miss=0, credit_low=0, liquidity=0, risk_high=0, ai_veto=1, filled=0
+2026-12-24 12:39:05,783 [INFO] XLP (Defensive_Equities): Oversold signal! Spot=$131.00 (>= SMA200+ATR $122.55, SMA200=$121.77), RSI=24.1
+2026-12-24 12:39:05,783 [INFO] XLP: Gemini NEWS VETO — Macro halt: bank contagion
+2026-12-24 12:39:05,783 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLP (RSI 24.1, $131.00/SMA200 $121.77)
+2026-12-24 12:39:05,783 [INFO] Heartbeat Scan Funnel (1 ETFs): below_sma200=0, near_sma200=0, falling_sma200=0, rsi_high=0, ivr_low=0, delta_miss=0, credit_low=0, liquidity=0, risk_high=0, ai_veto=1, filled=0
+2026-12-24 12:39:05,785 [INFO] XLP: Submitted Bull Put Spread order ORD50 @ $1.15 credit
+2026-12-24 12:39:05,786 [INFO] XLP: Submitted Bull Put Spread order ORD50 @ $0.85 credit
+2026-12-24 12:39:05,790 [INFO] Macro digest updated: systemic_halt=False, stressed_sectors=[], summary=calm
+2026-12-24 12:39:05,799 [WARNING] Macro digest sandbox fail-open: Sandbox fail-open neutral digest (FREENEWS RATE LIMIT HIT (429))
+2026-12-24 12:39:05,800 [WARNING] XLP: Tier-2 news sandbox fail-open: Sandbox fail-open neutral (FREENEWS RATE LIMIT HIT (429))
+2026-12-24 12:39:05,804 [INFO] QQQ (Broad_Index): Skipping — Correlation group 'US_Tech_Growth' already at cap (1/1).
+2026-12-24 12:39:05,804 [INFO] Heartbeat Scan Funnel (1 ETFs): below_sma200=0, near_sma200=0, falling_sma200=0, rsi_high=0, ivr_low=0, delta_miss=0, credit_low=0, liquidity=0, risk_high=0, ai_veto=0, filled=0, active_or_cap=1
+2026-12-24 12:39:05,811 [INFO] XLF (Cyclicals_Value): Skipping — Spot $100.15 too close to SMA200 (< SMA200 $100.05 + 0.5x ATR $2.00 = $101.05, RSI=18.8).
+2026-12-24 12:39:05,811 [INFO] Heartbeat Watchlist Top-5 Lowest RSI (live): XLF (RSI 18.8, $100.15/SMA200 $100.05)
+2026-12-24 12:39:05,811 [INFO] Heartbeat Scan Funnel (1 ETFs): below_sma200=0, near_sma200=1, falling_sma200=0, rsi_high=0, ivr_low=0, delta_miss=0, credit_low=0, liquidity=0, risk_high=0, ai_veto=0, filled=0
+2026-12-24 12:39:05,811 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://sandbox.tradier.com/v1, hybrid=False)
+2026-12-24 12:39:05,812 [INFO] Initialized TradierClient in SANDBOX mode (account=https://sandbox.tradier.com/v1, market_data=https://sandbox.tradier.com/v1, hybrid=False)
+2026-12-24 12:39:05,815 [INFO] XLP: GTC 50% Take-Profit placed (Order ORD1) @ $0.30 debit.
+2026-12-24 12:39:05,815 [INFO] XLP: Submitted closing order ORD1 @ $1.20 debit (cap $1.55)
