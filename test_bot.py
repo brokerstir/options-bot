@@ -22,23 +22,30 @@ class TestEnvironmentGuardrails(unittest.TestCase):
             importlib.reload(config)
             self.assertFalse(config.IS_SANDBOX)
             self.assertEqual(config.MAX_SPREAD_BID_ASK, 0.25)
+            self.assertEqual(config.MAX_SLIPPAGE_FROM_MID, 0.06)
+            self.assertEqual(config.WALK_STEP_DOLLARS, 0.01)
             self.assertEqual(config.TRADIER_BASE_URL, "https://api.tradier.com/v1")
 
         with patch.dict(os.environ, {"TRADIER_ENV": "sandbox"}):
             importlib.reload(config)
             self.assertTrue(config.IS_SANDBOX)
             self.assertEqual(config.MAX_SPREAD_BID_ASK, 1.25)
+            self.assertEqual(config.MAX_SLIPPAGE_FROM_MID, 0.25)
+            self.assertEqual(config.WALK_STEP_DOLLARS, 0.02)
             self.assertEqual(config.TRADIER_BASE_URL, "https://sandbox.tradier.com/v1")
 
     def test_startup_guardrail_fails_fast_in_prod_with_sandbox_threshold(self):
         with patch.dict(os.environ, {"TRADIER_ENV": "prod"}):
-            with patch.object(config, "MAX_SPREAD_BID_ASK", 1.25):
+            with patch.object(config, "MAX_SPREAD_BID_ASK", 1.25), patch.object(config, "MAX_SLIPPAGE_FROM_MID", 0.06):
+                with self.assertRaises(RuntimeError):
+                    bot.validate_environment_guardrails()
+            with patch.object(config, "MAX_SPREAD_BID_ASK", 0.25), patch.object(config, "MAX_SLIPPAGE_FROM_MID", 0.25):
                 with self.assertRaises(RuntimeError):
                     bot.validate_environment_guardrails()
 
     def test_startup_guardrail_passes_in_prod_with_prod_threshold(self):
         with patch.dict(os.environ, {"TRADIER_ENV": "prod"}):
-            with patch.object(config, "MAX_SPREAD_BID_ASK", 0.25):
+            with patch.object(config, "MAX_SPREAD_BID_ASK", 0.25), patch.object(config, "MAX_SLIPPAGE_FROM_MID", 0.06):
                 bot.validate_environment_guardrails()
 
 
@@ -381,25 +388,52 @@ class TestTier2EntryCorrelationAndCooldown(unittest.TestCase):
     def test_freenews_error_cooldown_prevents_repeated_calls(self):
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
-        db = bot.StateDB(db_path=os.path.join(tmpdir.name, "cool.db"))
 
-        analyst = bot.GeminiRiskAnalyst.__new__(bot.GeminiRiskAnalyst)
-        analyst.db = db
-        analyst.news_key = "k"
-        analyst.model = "gemini-test"
-        analyst.gemini = MagicMock()
+        # Production: strictly fail-closed + 15-min cooldown
+        db_prod = bot.StateDB(db_path=os.path.join(tmpdir.name, "cool_prod.db"))
+        analyst_prod = bot.GeminiRiskAnalyst.__new__(bot.GeminiRiskAnalyst)
+        analyst_prod.db = db_prod
+        analyst_prod.news_key = "k"
+        analyst_prod.model = "gemini-test"
+        analyst_prod.gemini = MagicMock()
 
-        mock_query = MagicMock(return_value=(False, [], "FREENEWS RATE LIMIT HIT (429)"))
-        with patch.object(analyst, "_query_freenews", mock_query):
-            d1 = analyst.get_macro_risk_digest()
+        mock_query_prod = MagicMock(return_value=(False, [], "FREENEWS RATE LIMIT HIT (429)"))
+        with patch.object(config, "IS_SANDBOX", False), patch.object(analyst_prod, "_query_freenews", mock_query_prod):
+            d1 = analyst_prod.get_macro_risk_digest()
             self.assertTrue(d1.systemic_halt)
-            self.assertEqual(mock_query.call_count, 1)
+            self.assertEqual(mock_query_prod.call_count, 1)
 
             # Second call within 15-min cooldown must fail closed from cache without hitting FreeNewsAPI again
-            d2 = analyst.get_macro_risk_digest()
+            d2 = analyst_prod.get_macro_risk_digest()
             self.assertTrue(d2.systemic_halt)
             self.assertIn("cooldown", d2.summary)
-            self.assertEqual(mock_query.call_count, 1)
+            self.assertEqual(mock_query_prod.call_count, 1)
+
+        # Sandbox: fail-open neutral digest + cooldown (no repeated API hammering)
+        db_sbx = bot.StateDB(db_path=os.path.join(tmpdir.name, "cool_sbx.db"))
+        analyst_sbx = bot.GeminiRiskAnalyst.__new__(bot.GeminiRiskAnalyst)
+        analyst_sbx.db = db_sbx
+        analyst_sbx.news_key = "k"
+        analyst_sbx.model = "gemini-test"
+        analyst_sbx.gemini = MagicMock()
+
+        mock_query_sbx = MagicMock(return_value=(False, [], "FREENEWS RATE LIMIT HIT (429)"))
+        with patch.object(config, "IS_SANDBOX", True), patch.object(analyst_sbx, "_query_freenews", mock_query_sbx):
+            s1 = analyst_sbx.get_macro_risk_digest()
+            self.assertFalse(s1.systemic_halt)
+            self.assertEqual(s1.stressed_sectors, [])
+            self.assertEqual(mock_query_sbx.call_count, 1)
+
+            s2 = analyst_sbx.get_macro_risk_digest()
+            self.assertFalse(s2.systemic_halt)
+            self.assertIn("cooldown", s2.summary)
+            self.assertEqual(mock_query_sbx.call_count, 1)
+
+            # Tier 2 in Sandbox also fails open on FreeNewsAPI 429 without caching a full-day veto
+            veto, reason = analyst_sbx.should_veto_news("XLP", "Defensive_Equities")
+            self.assertFalse(veto)
+            self.assertIn("Sandbox fail-open", reason)
+            self.assertIsNone(db_sbx.get_cached_veto("XLP"))
 
 
 class TestDirectionalCircuitBreakerAndFunnel(unittest.TestCase):
@@ -460,7 +494,9 @@ class TestDirectionalCircuitBreakerAndFunnel(unittest.TestCase):
         self.assertTrue(any("SPY dropped $21.00" in line for line in cm.output))
 
     def test_config_tuning_and_preserved_guardrails(self):
-        self.assertEqual(config.RSI_OVERSOLD_THRESHOLD, 42.0)
+        self.assertEqual(config.RSI_OVERSOLD_THRESHOLD, 46.0)
+        self.assertEqual(config.MIN_IV_RANK, 20.0)
+        self.assertEqual(config.BEAR_CALL_RSI_OVERBOUGHT, 54.0)
         self.assertFalse(config.REQUIRE_SHORT_BELOW_SMA200)
         self.assertEqual(config.MAX_RISK_PER_TRADE, 405.00)
         self.assertEqual(config.MAX_NEW_ENTRIES_PER_DAY, 1)
@@ -618,9 +654,9 @@ class TestPhase3UpgradesAndBearCallShadow(unittest.TestCase):
 
     def test_expanded_watchlist_and_config_integrity(self):
         self.assertEqual(len(config.ALL_TICKERS), 26)
-        self.assertEqual(config.MIN_IV_RANK, 30.0)
+        self.assertEqual(config.MIN_IV_RANK, 20.0)
         self.assertTrue(config.BEAR_CALL_SHADOW_ENABLED)
-        self.assertEqual(config.BEAR_CALL_RSI_OVERBOUGHT, 58.0)
+        self.assertEqual(config.BEAR_CALL_RSI_OVERBOUGHT, 54.0)
         self.assertEqual(config.CORRELATION_GROUPS.get("XLC"), "US_Tech_Growth")
         for sym in config.ALL_TICKERS:
             self.assertIn(sym, config.TICKER_NEWS_QUERY, f"Missing TICKER_NEWS_QUERY for {sym}")
@@ -819,6 +855,234 @@ class TestTradierErrorLoggingAndOrderPayload(unittest.TestCase):
         exit_tag = b.tradier.place_multileg_order.call_args[1]["tag"]
         self.assertRegex(exit_tag, r"^[A-Za-z0-9-]+$")
         self.assertNotIn("_", exit_tag)
+
+
+class TestPhase4MacroTuningAndBugFixes(unittest.TestCase):
+    def _make_history_df(self, closes, atr_range=1.0):
+        return pd.DataFrame({
+            "open": closes,
+            "high": [c + atr_range / 2.0 for c in closes],
+            "low": [c - atr_range / 2.0 for c in closes],
+            "close": closes,
+            "volume": [1_000_000] * len(closes),
+        })
+
+    def _make_bot(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db_path = os.path.join(tmpdir.name, "p4.db")
+        journal_path = os.path.join(tmpdir.name, "journal.csv")
+
+        p_journal = patch.object(bot, "JOURNAL_FILE", journal_path)
+        p_journal.start()
+        self.addCleanup(p_journal.stop)
+
+        b = bot.BullPutBot.__new__(bot.BullPutBot)
+        b.db = bot.StateDB(db_path=db_path)
+        b.tradier = MagicMock()
+        b.ai = MagicMock()
+        b.scan_count = 0
+        b.history_cache = {}
+        b.stop_breach_counts = {}
+        b.shadow_logged_today = set()
+        b.veto_logged_keys = set()
+        b.market_circuit_breaker_tripped = MagicMock(return_value=False)
+        return b, journal_path
+
+    def test_macro_and_news_schemas_and_prompts_exclude_scheduled_releases(self):
+        # Verify Pydantic field descriptions (sent to Gemini JSON schema) forbid scheduled-release halts
+        sys_desc = bot.MacroRiskDigest.model_fields["systemic_halt"].description
+        self.assertIn("NEVER", sys_desc)
+        self.assertIn("PCE", sys_desc)
+        self.assertNotIn("within 24 hours", sys_desc)
+
+        veto_desc = bot.NewsVetoDecision.model_fields["veto"].description
+        self.assertIn("regulatory shutdown", veto_desc)
+        self.assertNotIn("Tier-1 macro", veto_desc)
+
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = bot.StateDB(db_path=os.path.join(tmpdir.name, "p4_prompts.db"))
+        analyst = bot.GeminiRiskAnalyst.__new__(bot.GeminiRiskAnalyst)
+        analyst.db = db
+        analyst.news_key = "k"
+        analyst.model = "gemini-test"
+        analyst.gemini = MagicMock()
+
+        macro_resp = MagicMock()
+        macro_resp.text = '{"systemic_halt": false, "stressed_sectors": [], "summary": "calm"}'
+        veto_resp = MagicMock()
+        veto_resp.text = '{"veto": false, "reason": "no shock"}'
+        analyst.gemini.models.generate_content.side_effect = [macro_resp, veto_resp]
+
+        with patch.object(analyst, "_query_freenews", return_value=(True, [("PCE ahead", "- [2026-12-22] PCE ahead")], "OK")):
+            with patch("bot.time.sleep"):
+                veto, _ = analyst.should_veto_news("XLP", "Defensive_Equities")
+        self.assertFalse(veto)
+        calls = analyst.gemini.models.generate_content.call_args_list
+        macro_prompt = calls[0][1]["contents"]
+        veto_prompt = calls[1][1]["contents"]
+        self.assertIn("NEVER set systemic_halt=true for routine scheduled economic releases", macro_prompt)
+        self.assertNotIn("within 24 hours", macro_prompt)
+        self.assertIn("regulatory shutdown", veto_prompt)
+        self.assertNotIn("within 24 hours", veto_prompt)
+
+    def test_macro_gemini_error_sets_cooldown_to_protect_freenews_quota(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = bot.StateDB(db_path=os.path.join(tmpdir.name, "gem_err.db"))
+        analyst = bot.GeminiRiskAnalyst.__new__(bot.GeminiRiskAnalyst)
+        analyst.db = db
+        analyst.news_key = "k"
+        analyst.model = "gemini-test"
+        analyst.gemini = MagicMock()
+        analyst.gemini.models.generate_content.side_effect = RuntimeError("503 unavailable")
+
+        mock_query = MagicMock(return_value=(True, [("Headline", "- Headline")], "OK"))
+        with patch.object(analyst, "_query_freenews", mock_query), patch("bot.time.sleep"):
+            d1 = analyst.get_macro_risk_digest()
+            self.assertTrue(d1.systemic_halt)
+            first_calls = mock_query.call_count
+            self.assertEqual(first_calls, len(config.MACRO_NEWS_QUERIES))
+
+            # Second call within cooldown must NOT re-query FreeNewsAPI
+            d2 = analyst.get_macro_risk_digest()
+            self.assertTrue(d2.systemic_halt)
+            self.assertIn("cooldown", d2.summary)
+            self.assertEqual(mock_query.call_count, first_calls)
+
+    def test_walk_and_fill_spread_uses_sandbox_room_and_respects_max_risk_floor(self):
+        b, _ = self._make_bot()
+        b.tradier.place_multileg_order.return_value = "ORD50"
+        b._walk_limit_order = MagicMock(return_value=1.00)
+
+        # $5-wide spread with mid=$1.15 -> mid - $0.25 = $0.90, but $405 max risk floor requires >= $0.95!
+        cand_5w = {
+            "symbol": "XLP",
+            "spread_width": 5.0,
+            "mid_credit": 1.15,
+            "short_put": {"symbol": "XLP270129P00085000", "strike": 85.0},
+            "long_put": {"symbol": "XLP270129P00080000", "strike": 80.0},
+        }
+        with patch.object(config, "MAX_SLIPPAGE_FROM_MID", 0.25):
+            b.walk_and_fill_spread(cand_5w)
+        # bound_price passed to _walk_limit_order must be $0.95 (preserving $405 max risk), NOT $0.90
+        bound_5w = b._walk_limit_order.call_args[0][4]
+        self.assertAlmostEqual(bound_5w, 0.95, places=2)
+
+        # $3-wide spread with mid=$0.85 -> 15% floor = $0.45, mid - $0.25 = $0.60 -> bound = $0.60
+        cand_3w = {
+            "symbol": "XLP",
+            "spread_width": 3.0,
+            "mid_credit": 0.85,
+            "short_put": {"symbol": "XLP270129P00085000", "strike": 85.0},
+            "long_put": {"symbol": "XLP270129P00082000", "strike": 82.0},
+        }
+        with patch.object(config, "MAX_SLIPPAGE_FROM_MID", 0.25):
+            b.walk_and_fill_spread(cand_3w)
+        bound_3w = b._walk_limit_order.call_args[0][4]
+        self.assertAlmostEqual(bound_3w, 0.60, places=2)
+
+    def test_veto_news_deduplicated_within_macro_bucket(self):
+        b, journal_path = self._make_bot()
+        closes = [100.0 + 0.2 * i for i in range(200)] + [142.0, 140.0, 138.0, 136.0, 135.0, 134.0, 133.0, 132.5, 132.0, 131.5]
+        df = self._make_history_df(closes, atr_range=1.0)
+        b.get_daily_history = MagicMock(return_value=df)
+        b.tradier.get_quotes.return_value = {"XLP": {"last": 131.0}}
+        fake_cand = {
+            "symbol": "XLP",
+            "expiration": "2027-01-29",
+            "short_put": {"symbol": "XLP270129P00085000", "strike": 85.0, "greeks": {"delta": -0.25}},
+            "long_put": {"symbol": "XLP270129P00082000", "strike": 82.0},
+            "spread_width": 3.0,
+            "mid_credit": 0.60,
+            "ivr": 54.0,
+        }
+        b.select_bull_put_spread = MagicMock(return_value=fake_cand)
+        b.ai.should_veto_news.return_value = (True, "Macro halt: bank contagion")
+
+        with patch.object(config, "ALL_TICKERS", ["XLP"]):
+            # Three consecutive 3-minute scans in the same 45-min bucket -> 1 journal row
+            with patch.object(b.db, "current_macro_bucket", return_value="2026-12-22_14"):
+                b.scan_for_entries()
+                b.scan_for_entries()
+                b.scan_for_entries()
+            # Next 45-min bucket -> allowed to log once again
+            with patch.object(b.db, "current_macro_bucket", return_value="2026-12-22_15"):
+                b.scan_for_entries()
+
+        with open(journal_path, "r") as f:
+            rows = [line for line in f.read().splitlines() if "VETO_NEWS" in line]
+        self.assertEqual(len(rows), 2)
+        self.assertIn("XLP270129P00085000", rows[0])
+
+    def test_select_spread_falls_back_across_strikes_and_expirations_and_rejects_zero_quotes(self):
+        b, _ = self._make_bot()
+        exp_weekly = (bot.today_et() + timedelta(days=37)).strftime("%Y-%m-%d")
+        exp_monthly = (bot.today_et() + timedelta(days=42)).strftime("%Y-%m-%d")
+        b.tradier.get_expirations.return_value = [exp_weekly, exp_monthly]
+
+        closes = [100.0 + (0.5 if i % 2 == 0 else -0.5) for i in range(120)] + [
+            100.0 + (2.5 if i % 2 == 0 else -2.5) for i in range(100)
+        ]
+        df = self._make_history_df(closes, atr_range=1.0)
+
+        # Weekly (closer to 37 DTE) has a zero-quote protective leg (must be rejected!),
+        # Monthly has two valid short puts: -0.25 fails credit_low, -0.29 passes cleanly.
+        weekly_chain = [
+            {"symbol": "W_S", "option_type": "put", "strike": 95.0, "bid": 1.00, "ask": 1.10, "greeks": {"delta": -0.25, "mid_iv": 0.90}},
+            {"symbol": "W_L", "option_type": "put", "strike": 90.0, "bid": 0.00, "ask": 0.00, "greeks": {"delta": -0.10, "mid_iv": 0.90}},
+        ]
+        monthly_chain = [
+            {"symbol": "M_S1", "option_type": "put", "strike": 95.0, "bid": 0.50, "ask": 0.60, "greeks": {"delta": -0.25, "mid_iv": 0.90}},
+            {"symbol": "M_S2", "option_type": "put", "strike": 96.0, "bid": 1.30, "ask": 1.40, "greeks": {"delta": -0.29, "mid_iv": 0.90}},
+            {"symbol": "M_L1", "option_type": "put", "strike": 91.0, "bid": 0.25, "ask": 0.35, "greeks": {"delta": -0.12, "mid_iv": 0.90}},
+            {"symbol": "M_L2", "option_type": "put", "strike": 90.0, "bid": 0.15, "ask": 0.25, "greeks": {"delta": -0.10, "mid_iv": 0.90}},
+        ]
+        b.tradier.get_option_chain.side_effect = lambda sym, exp: weekly_chain if exp == exp_weekly else monthly_chain
+
+        cand = b.select_bull_put_spread("XLF", 100.0, df, sma_200=95.0)
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand["expiration"], exp_monthly)
+        self.assertEqual(cand["short_put"]["symbol"], "M_S2")
+        self.assertEqual(cand["long_put"]["symbol"], "M_L1")
+
+    def test_manage_exits_skips_stale_zero_long_quote(self):
+        b, _ = self._make_bot()
+        exp_str = (bot.today_et() + timedelta(days=35)).strftime("%Y-%m-%d")
+        b.db.add_spread({
+            "symbol": "XLP",
+            "sector": "Defensive_Equities",
+            "expiration": exp_str,
+            "short_symbol": "XLP270129P00085000",
+            "long_symbol": "XLP270129P00082000",
+            "spread_width": 3.0,
+            "quantity": 1,
+            "entry_credit": 0.60,
+            "tp_order_id": "TP1",
+            "opened_at": "2026-12-22T10:15:00-05:00",
+            "entry_rsi": 40.0,
+            "entry_ivr": 54.0,
+            "ai_notes": "ok",
+        })
+        b.tradier.get_order_status.return_value = {"status": "open", "avg_fill_price": 0.0}
+        b.tradier.get_quotes.return_value = {
+            "XLP270129P00085000": {"bid": 1.40, "ask": 1.60},
+            "XLP270129P00082000": {"bid": 0.0, "ask": 0.0},
+        }
+        b.walk_and_close_spread = MagicMock()
+        b.manage_exits()
+        b.manage_exits()
+        b.walk_and_close_spread.assert_not_called()
+        self.assertEqual(b.stop_breach_counts, {})
+
+    def test_compute_rsi_zero_loss_returns_100_not_nan(self):
+        rising = pd.Series([100.0 + i for i in range(30)])
+        rsi_up = bot.compute_rsi(rising, 14)
+        self.assertEqual(rsi_up, 100.0)
+        flat = pd.Series([100.0] * 30)
+        rsi_flat = bot.compute_rsi(flat, 14)
+        self.assertEqual(rsi_flat, 50.0)
 
 
 if __name__ == "__main__":

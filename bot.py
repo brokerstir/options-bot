@@ -77,16 +77,22 @@ def _as_list(val) -> list:
 
 
 def validate_environment_guardrails():
-    """Fail fast if a sandbox liquidity tolerance could ever run outside sandbox."""
+    """Fail fast if a sandbox liquidity or slippage tolerance could ever run outside sandbox."""
     env = os.getenv("TRADIER_ENV", config.TRADIER_ENV).strip().lower()
     if env != "sandbox" and config.MAX_SPREAD_BID_ASK > 0.25:
         raise RuntimeError(
             f"SAFETY GUARDRAIL VIOLATION: TRADIER_ENV='{env}' cannot run with "
             f"MAX_SPREAD_BID_ASK=${config.MAX_SPREAD_BID_ASK:.2f} (> $0.25)."
         )
+    if env != "sandbox" and config.MAX_SLIPPAGE_FROM_MID > 0.06:
+        raise RuntimeError(
+            f"SAFETY GUARDRAIL VIOLATION: TRADIER_ENV='{env}' cannot run with "
+            f"MAX_SLIPPAGE_FROM_MID=${config.MAX_SLIPPAGE_FROM_MID:.2f} (> $0.06)."
+        )
     log.info(
         f"Environment guardrails OK: TRADIER_ENV={env}, IS_SANDBOX={config.IS_SANDBOX}, "
-        f"MAX_SPREAD_BID_ASK=${config.MAX_SPREAD_BID_ASK:.2f}"
+        f"MAX_SPREAD_BID_ASK=${config.MAX_SPREAD_BID_ASK:.2f}, "
+        f"MAX_SLIPPAGE_FROM_MID=${config.MAX_SLIPPAGE_FROM_MID:.2f}"
     )
 
 
@@ -103,16 +109,18 @@ def parse_occ_strike(option_symbol: str) -> float | None:
 class MacroRiskDigest(BaseModel):
     systemic_halt: bool = Field(
         description=(
-            "True ONLY if an acute, market-wide shock or imminent Tier-1 macro event "
-            "(FOMC decision, CPI, PCE, Non-Farm Payrolls within 24 hours, systemic liquidity crisis, "
-            "or major tariff shock) threatens all risk assets; otherwise False."
+            "True ONLY if an active, unscheduled systemic crisis threatens all risk assets "
+            "(bank failure/contagion, exchange-wide trading halt, emergency Fed rate cut or intervention, "
+            "or sudden major geopolitical/war shock). NEVER set True for routine scheduled economic releases "
+            "(PCE, CPI, NFP, FOMC, GDP), rate commentary, or normal rallies/pullbacks."
         )
     )
     stressed_sectors: list[str] = Field(
         default_factory=list,
         description=(
-            "List of sector bucket names from WATCHLIST_BY_SECTOR experiencing acute sector-wide stress "
-            "in today's market reports; empty list if none."
+            "List of sector bucket names from WATCHLIST_BY_SECTOR experiencing an acute, breaking sector shock "
+            "(regulatory shutdown, fraud, bankruptcy contagion, sudden embargo/sanction); "
+            "empty list for routine rotation, valuation chatter, or upcoming macro calendars."
         ),
     )
     summary: str = Field(description="Concise 1-sentence macro/sector wrap.")
@@ -120,7 +128,11 @@ class MacroRiskDigest(BaseModel):
 
 class NewsVetoDecision(BaseModel):
     veto: bool = Field(
-        description="True ONLY to block the ETF trade due to an acute sector/asset-class or Tier-1 macro shock; False to allow."
+        description=(
+            "True ONLY to block the ETF trade due to an acute, breaking sector/ETF shock "
+            "(regulatory shutdown, fraud, bankruptcy contagion, sudden embargo/sanction); "
+            "False for routine rotation, valuation chatter, normal pullbacks, or upcoming macro calendars."
+        )
     )
     reason: str = Field(description="Concise 1-sentence explanation.")
 
@@ -314,8 +326,8 @@ class StateDB:
             return None
         return None
 
-    def save_macro_error_cooldown(self, summary: str):
-        self.save_macro_cache("__ERROR_COOLDOWN__", True, [], summary)
+    def save_macro_error_cooldown(self, summary: str, systemic_halt: bool = True):
+        self.save_macro_cache("__ERROR_COOLDOWN__", systemic_halt, [], summary)
 
     def count_entries_today(self) -> int:
         """Counts OPEN entries today across StateDB active_spreads and trade_journal.csv."""
@@ -584,9 +596,14 @@ def compute_rsi(closes: pd.Series, period: int = 14) -> float:
     delta = closes.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rsi = 100 - (100 / (1 + rs))
-    return float(rsi.iloc[-1])
+    last_gain = float(gain.iloc[-1])
+    last_loss = float(loss.iloc[-1])
+    if math.isnan(last_gain) or math.isnan(last_loss):
+        return 50.0
+    if last_loss == 0.0:
+        return 100.0 if last_gain > 0.0 else 50.0
+    rs = last_gain / last_loss
+    return float(100.0 - (100.0 / (1.0 + rs)))
 
 
 def compute_atr(df: pd.DataFrame, period: int = 14) -> float:
@@ -662,8 +679,17 @@ class GeminiRiskAnalyst:
             for a in articles[:limit]:
                 title = (a.get("title") or "").strip()
                 desc = (a.get("subtitle") or a.get("description") or "").strip()
+                pub_date = (
+                    a.get("published_at")
+                    or a.get("publishedAt")
+                    or a.get("pubDate")
+                    or a.get("date")
+                    or ""
+                )
+                pub_date = str(pub_date).strip()
+                date_prefix = f"[{pub_date[:16]}] " if pub_date else ""
                 if title:
-                    line = f"- {title}: {desc}".strip() if desc else f"- {title}"
+                    line = f"- {date_prefix}{title}: {desc}".strip() if desc else f"- {date_prefix}{title}"
                     items.append((title, line))
             return True, items, "OK"
         except Exception as e:
@@ -688,6 +714,8 @@ class GeminiRiskAnalyst:
         cooldown = self.db.get_macro_error_cooldown()
         if cooldown is not None:
             sys_halt, stressed, summary = cooldown
+            if not config.IS_SANDBOX:
+                sys_halt = True
             return MacroRiskDigest(
                 systemic_halt=sys_halt,
                 stressed_sectors=stressed,
@@ -701,9 +729,19 @@ class GeminiRiskAnalyst:
                 time.sleep(0.4)
             ok, items, status_note = self._query_freenews(q_term, label=f"MACRO:{q_term}", limit=8)
             if not ok:
-                # FAIL-CLOSED with short cooldown so consecutive 3-min scans don't burn remaining API quota
+                if config.IS_SANDBOX:
+                    # Sandbox fails open on FreeNewsAPI 429/errors with cooldown to avoid hammering API
+                    neutral_summary = f"Sandbox fail-open neutral digest ({status_note})"
+                    log.warning(f"Macro digest sandbox fail-open: {neutral_summary}")
+                    self.db.save_macro_error_cooldown(neutral_summary, systemic_halt=False)
+                    return MacroRiskDigest(
+                        systemic_halt=False,
+                        stressed_sectors=[],
+                        summary=neutral_summary,
+                    )
+                # Production remains strictly FAIL-CLOSED with cooldown so consecutive 3-min scans don't burn quota
                 fail_summary = f"Fail-closed ({status_note})"
-                self.db.save_macro_error_cooldown(fail_summary)
+                self.db.save_macro_error_cooldown(fail_summary, systemic_halt=True)
                 return MacroRiskDigest(
                     systemic_halt=True,
                     stressed_sectors=[],
@@ -737,14 +775,13 @@ class GeminiRiskAnalyst:
             + "\n\nRecent macro & market headlines:\n"
             + "\n".join(combined_headlines)
             + "\n\nInstructions:\n"
-            "1. Set systemic_halt=true ONLY if headlines indicate an acute, market-wide shock or imminent Tier-1 "
-            "macro event within 24 hours (FOMC rate decision, CPI, PCE, Non-Farm Payrolls within 24 hours, "
-            "systemic liquidity/banking crisis, or major market-wide tariff shock) that threatens all risk assets. "
-            "Set systemic_halt=false for routine Fed commentary, normal pullbacks, or retrospective market wraps.\n"
-            f"2. Populate stressed_sectors using ONLY exact bucket names from {valid_buckets} experiencing acute, "
-            "sector-wide stress in today's market reports (e.g., sweeping chip export controls -> 'Semiconductors', "
-            "regional banking stress -> 'Cyclicals_Value', crude/OPEC shock -> 'Commodities_Energy'). "
-            "Leave stressed_sectors empty ([]) for normal rotation or routine commentary.\n"
+            "1. Set systemic_halt=true STRICTLY for active, unscheduled systemic crises threatening all risk assets "
+            "(bank failure/contagion, exchange-wide trading halt, emergency Fed rate cut or intervention, "
+            "sudden major geopolitical/war shock). NEVER set systemic_halt=true for routine scheduled economic "
+            "releases (PCE, CPI, NFP, FOMC, GDP), rate commentary, normal rallies/pullbacks, or stale/retrospective wraps.\n"
+            f"2. Populate stressed_sectors using ONLY exact bucket names from {valid_buckets} experiencing an acute, "
+            "breaking sector shock today (regulatory shutdown, fraud, bankruptcy contagion, sudden embargo/sanction). "
+            "Leave stressed_sectors empty ([]) for routine rotation, valuation chatter, or upcoming macro calendars.\n"
             "3. Provide a concise 1-sentence macro/sector wrap in summary."
         )
         try:
@@ -772,10 +809,12 @@ class GeminiRiskAnalyst:
             )
         except Exception as e:
             log.error(f"Gemini Macro Digest API error: {e}")
+            fail_summary = f"Fail-closed due to Gemini API error: {e}"
+            self.db.save_macro_error_cooldown(fail_summary, systemic_halt=True)
             return MacroRiskDigest(
                 systemic_halt=True,
                 stressed_sectors=[],
-                summary=f"Fail-closed due to Gemini API error: {e}",
+                summary=fail_summary,
             )
 
     def should_veto_news(self, symbol: str, sector: str) -> tuple[bool, str]:
@@ -797,7 +836,11 @@ class GeminiRiskAnalyst:
         query_term = config.TICKER_NEWS_QUERY.get(symbol, symbol)
         ok, headlines, status_note = self._fetch_recent_headlines(symbol)
         if not ok:
-            # FAIL-CLOSED: Do NOT cache API/rate-limit errors for the whole day; block this attempt safely
+            if config.IS_SANDBOX:
+                msg = f"Sandbox fail-open neutral ({status_note})"
+                log.warning(f"{symbol}: Tier-2 news sandbox fail-open: {msg}")
+                return False, msg
+            # Production FAIL-CLOSED: Do NOT cache API/rate-limit errors for the whole day; block this attempt safely
             return True, f"Fail-closed: {status_note}"
 
         if not headlines:
@@ -809,16 +852,17 @@ class GeminiRiskAnalyst:
         today_str = today_et().isoformat()
         prompt = (
             f"Current Date/Time (U.S. Eastern): {today_str} ({now_et_str})\n\n"
-            f"You are an institutional ETF & macro risk filter for an automated options bot considering selling a "
+            f"You are an institutional ETF & sector shock filter for an automated options bot considering selling a "
             f"30-45 DTE Bull Put Credit Spread on {symbol} (Sector Bucket: {sector}, Search Theme: '{query_term}') "
-            f"after an oversold dip in a primary uptrend (Spot > 200-day SMA).\n\n"
+            f"after a pullback in a primary uptrend (Spot > 200-day SMA).\n\n"
             f"Review these recent '{query_term}' headlines:\n" + "\n".join(headlines) + "\n\n"
             f"Because {symbol} is a diversified ETF rather than a single company, do NOT veto for isolated "
-            f"single-stock earnings, individual executive changes, or routine analyst commentary.\n"
-            f"Set veto=true ONLY if {symbol} faces an acute sector/asset-class shock: emergency Fed or central-bank "
-            f"intervention, major new export controls or tariffs, bank failure contagion, OPEC production shock, "
-            f"or an imminent Tier-1 macro data release (FOMC, CPI, PCE, Non-Farm Payrolls) within 24 hours.\n"
-            f"Set veto=false for routine technical pullbacks, profit-taking, or normal market commentary."
+            f"single-stock earnings, individual executive changes, routine sector rotation, valuation chatter, "
+            f"normal pullbacks/rallies, stale/retrospective articles, or upcoming scheduled macro calendars "
+            f"(PCE, CPI, NFP, FOMC, GDP).\n"
+            f"Set veto=true ONLY if {symbol} faces an acute, breaking sector/ETF shock right now: "
+            f"regulatory shutdown, fraud, bankruptcy contagion, or sudden embargo/sanction.\n"
+            f"Set veto=false otherwise."
         )
         try:
             resp = self.gemini.models.generate_content(
@@ -897,6 +941,7 @@ class BullPutBot:
         self.history_cache: dict[tuple[str, str], pd.DataFrame] = {}
         self.stop_breach_counts: dict[str, int] = {}
         self.shadow_logged_today: set[tuple[str, str, float]] = set()
+        self.veto_logged_keys: set[tuple[str, str, str]] = set()
         if self.db.is_halted():
             log.critical("Bot started with persistent HALTED flag set: new entries disabled, exits still managed.")
 
@@ -1014,116 +1059,142 @@ class BullPutBot:
             )
             return None
 
-        _, target_exp = sorted(valid_exps)[0]
-        chain = self.tradier.get_option_chain(symbol, target_exp)
-        puts = [o for o in chain if o.get("option_type") == "put" and o.get("greeks")]
-        if not puts:
-            _bump("no_chain")
-            log.info(f"{symbol}: Skipping — Empty put option chain or missing greeks for {target_exp}.")
-            return None
+        first_fail_gate = None
+        first_fail_msg = None
 
-        atm_put = min(puts, key=lambda x: abs(safe_float(x["strike"]) - spot_price))
-        atm_iv = safe_float(atm_put["greeks"].get("mid_iv"), 0.0)
-        ivr = compute_iv_rank(df_hist, atm_iv)
-        if ivr < config.MIN_IV_RANK:
-            _bump("ivr_low")
-            log.info(
-                f"{symbol}: Skipping — IV Rank {ivr:.1f} < {config.MIN_IV_RANK} "
-                f"(ATM IV={atm_iv:.3f}, exp={target_exp})."
-            )
-            return None
-
-        short_candidates = []
-        for p in puts:
-            p_strike = safe_float(p.get("strike"), 0.0)
-            if config.REQUIRE_SHORT_BELOW_SMA200 and sma_200 is not None and p_strike > sma_200:
+        for _, target_exp in sorted(valid_exps):
+            chain = self.tradier.get_option_chain(symbol, target_exp)
+            puts = [o for o in chain if o.get("option_type") == "put" and o.get("greeks")]
+            if not puts:
+                if first_fail_gate is None:
+                    first_fail_gate = "no_chain"
+                    first_fail_msg = f"{symbol}: Skipping — Empty put option chain or missing greeks for {target_exp}."
                 continue
-            delta = safe_float(p["greeks"].get("delta"), 0.0)
-            if abs(delta - config.TARGET_SHORT_DELTA) <= config.DELTA_TOLERANCE:
-                short_candidates.append((abs(delta - config.TARGET_SHORT_DELTA), p))
-        if not short_candidates:
-            _bump("delta_miss")
-            deltas = [safe_float(p["greeks"].get("delta"), 0.0) for p in puts]
-            nearest_d = min(deltas, key=lambda d: abs(d - config.TARGET_SHORT_DELTA)) if deltas else 0.0
-            sma_note = (
-                f" with strike <= SMA200 (${sma_200:.2f})"
-                if config.REQUIRE_SHORT_BELOW_SMA200 and sma_200 is not None
-                else ""
-            )
-            log.info(
-                f"{symbol}: Skipping — No short put within delta {config.TARGET_SHORT_DELTA:.2f} ± "
-                f"{config.DELTA_TOLERANCE:.2f}{sma_note} on {target_exp} (nearest delta={nearest_d:.3f})."
-            )
-            return None
 
-        short_put = sorted(short_candidates, key=lambda x: x[0])[0][1]
-        short_strike = safe_float(short_put["strike"])
+            atm_put = min(puts, key=lambda x: abs(safe_float(x["strike"]) - spot_price))
+            atm_iv = safe_float(atm_put["greeks"].get("mid_iv"), 0.0)
+            ivr = compute_iv_rank(df_hist, atm_iv)
+            if ivr < config.MIN_IV_RANK:
+                if first_fail_gate is None:
+                    first_fail_gate = "ivr_low"
+                    first_fail_msg = (
+                        f"{symbol}: Skipping — IV Rank {ivr:.1f} < {config.MIN_IV_RANK} "
+                        f"(ATM IV={atm_iv:.3f}, exp={target_exp})."
+                    )
+                continue
 
-        long_candidates = []
-        for p in puts:
-            p_strike = safe_float(p["strike"])
-            width = round(short_strike - p_strike, 2)
-            if config.SPREAD_WIDTH_MIN <= width <= config.SPREAD_WIDTH_MAX:
-                long_candidates.append((width, p))
-        if not long_candidates:
-            _bump("no_width")
-            log.info(
-                f"{symbol}: Skipping — No protective long put ${config.SPREAD_WIDTH_MIN:.2f}-${config.SPREAD_WIDTH_MAX:.2f} "
-                f"below short strike ${short_strike:.2f} on {target_exp}."
-            )
-            return None
+            short_candidates = []
+            for p in puts:
+                p_strike = safe_float(p.get("strike"), 0.0)
+                if config.REQUIRE_SHORT_BELOW_SMA200 and sma_200 is not None and p_strike > sma_200:
+                    continue
+                delta = safe_float(p["greeks"].get("delta"), 0.0)
+                if abs(delta - config.TARGET_SHORT_DELTA) <= config.DELTA_TOLERANCE:
+                    short_candidates.append((abs(delta - config.TARGET_SHORT_DELTA), p))
+            if not short_candidates:
+                if first_fail_gate is None:
+                    deltas = [safe_float(p["greeks"].get("delta"), 0.0) for p in puts]
+                    nearest_d = min(deltas, key=lambda d: abs(d - config.TARGET_SHORT_DELTA)) if deltas else 0.0
+                    sma_note = (
+                        f" with strike <= SMA200 (${sma_200:.2f})"
+                        if config.REQUIRE_SHORT_BELOW_SMA200 and sma_200 is not None
+                        else ""
+                    )
+                    first_fail_gate = "delta_miss"
+                    first_fail_msg = (
+                        f"{symbol}: Skipping — No short put within delta {config.TARGET_SHORT_DELTA:.2f} ± "
+                        f"{config.DELTA_TOLERANCE:.2f}{sma_note} on {target_exp} (nearest delta={nearest_d:.3f})."
+                    )
+                continue
 
-        # Try protective strikes from widest to narrowest within [$2.00, $5.00]
-        widest_diag = None
-        widest_fail_gate = None
-        for actual_width, long_put in sorted(long_candidates, key=lambda x: x[0], reverse=True):
-            long_strike = safe_float(long_put["strike"])
-            spread_bid = safe_float(short_put.get("bid")) - safe_float(long_put.get("ask"))
-            spread_ask = safe_float(short_put.get("ask")) - safe_float(long_put.get("bid"))
-            spread_ba_width = round(spread_ask - spread_bid, 2)
-            mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
-            min_credit_req = round(actual_width * config.MIN_CREDIT_PCT_OF_WIDTH, 2)
-            max_loss = round((actual_width - mid_credit) * 100.0, 2)
+            for _, short_put in sorted(short_candidates, key=lambda x: x[0]):
+                short_strike = safe_float(short_put["strike"])
+                s_bid = safe_float(short_put.get("bid"), 0.0)
+                s_ask = safe_float(short_put.get("ask"), 0.0)
+                if s_bid <= 0.0 or s_ask < s_bid:
+                    if first_fail_gate is None:
+                        first_fail_gate = "liquidity"
+                        first_fail_msg = (
+                            f"{symbol}: Skipping — Invalid/zero quote on short put ${short_strike:.2f} "
+                            f"(bid=${s_bid:.2f}, ask=${s_ask:.2f}) on {target_exp}."
+                        )
+                    continue
 
-            if (
-                spread_ba_width <= config.MAX_SPREAD_BID_ASK
-                and mid_credit >= min_credit_req
-                and max_loss <= config.MAX_RISK_PER_TRADE
-            ):
-                log.info(
-                    f"{symbol}: Candidate selected — {target_exp} ${short_strike:.2f}/${long_strike:.2f} "
-                    f"(width=${actual_width:.2f}, mid=${mid_credit:.2f}, ba=${spread_ba_width:.2f}, IVR={ivr:.1f})"
-                )
-                return {
-                    "symbol": symbol,
-                    "expiration": target_exp,
-                    "short_put": short_put,
-                    "long_put": long_put,
-                    "spread_width": actual_width,
-                    "mid_credit": mid_credit,
-                    "ivr": ivr
-                }
+                long_candidates = []
+                for p in puts:
+                    p_strike = safe_float(p["strike"])
+                    width = round(short_strike - p_strike, 2)
+                    if config.SPREAD_WIDTH_MIN <= width <= config.SPREAD_WIDTH_MAX:
+                        long_candidates.append((width, p))
+                if not long_candidates:
+                    if first_fail_gate is None:
+                        first_fail_gate = "no_width"
+                        first_fail_msg = (
+                            f"{symbol}: Skipping — No protective long put "
+                            f"${config.SPREAD_WIDTH_MIN:.2f}-${config.SPREAD_WIDTH_MAX:.2f} "
+                            f"below short strike ${short_strike:.2f} on {target_exp}."
+                        )
+                    continue
 
-            if widest_diag is None:
-                if spread_ba_width > config.MAX_SPREAD_BID_ASK:
-                    widest_fail_gate = "liquidity"
-                elif mid_credit < min_credit_req:
-                    widest_fail_gate = "credit_low"
-                else:
-                    widest_fail_gate = "risk_high"
-                widest_diag = (
-                    f"${short_strike:.2f}/${long_strike:.2f} width=${actual_width:.2f} on {target_exp}: "
-                    f"ba=${spread_ba_width:.2f} (max ${config.MAX_SPREAD_BID_ASK:.2f}), "
-                    f"credit=${mid_credit:.2f} (min ${min_credit_req:.2f}), "
-                    f"max_loss=${max_loss:.0f} (max ${config.MAX_RISK_PER_TRADE:.0f})"
-                )
+                # Try protective strikes from widest to narrowest within [$2.00, $5.00]
+                for actual_width, long_put in sorted(long_candidates, key=lambda x: x[0], reverse=True):
+                    long_strike = safe_float(long_put["strike"])
+                    l_bid = safe_float(long_put.get("bid"), 0.0)
+                    l_ask = safe_float(long_put.get("ask"), 0.0)
+                    if l_ask <= 0.0 or l_ask < l_bid:
+                        if first_fail_gate is None:
+                            first_fail_gate = "liquidity"
+                            first_fail_msg = (
+                                f"{symbol}: Skipping — Invalid/zero quote on long put ${long_strike:.2f} "
+                                f"(bid=${l_bid:.2f}, ask=${l_ask:.2f}) on {target_exp}."
+                            )
+                        continue
 
-        if widest_fail_gate:
-            _bump(widest_fail_gate)
-        log.info(
-            f"{symbol}: Skipping — No spread across {len(long_candidates)} width(s) passed filters "
-            f"(widest {widest_diag})."
-        )
+                    spread_bid = s_bid - l_ask
+                    spread_ask = s_ask - l_bid
+                    spread_ba_width = round(spread_ask - spread_bid, 2)
+                    mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
+                    min_credit_req = round(actual_width * config.MIN_CREDIT_PCT_OF_WIDTH, 2)
+                    max_loss = round((actual_width - mid_credit) * 100.0, 2)
+
+                    if (
+                        spread_ba_width <= config.MAX_SPREAD_BID_ASK
+                        and mid_credit >= min_credit_req
+                        and max_loss <= config.MAX_RISK_PER_TRADE
+                    ):
+                        log.info(
+                            f"{symbol}: Candidate selected — {target_exp} ${short_strike:.2f}/${long_strike:.2f} "
+                            f"(width=${actual_width:.2f}, mid=${mid_credit:.2f}, ba=${spread_ba_width:.2f}, IVR={ivr:.1f})"
+                        )
+                        return {
+                            "symbol": symbol,
+                            "expiration": target_exp,
+                            "short_put": short_put,
+                            "long_put": long_put,
+                            "spread_width": actual_width,
+                            "mid_credit": mid_credit,
+                            "ivr": ivr
+                        }
+
+                    if first_fail_gate is None:
+                        if spread_ba_width > config.MAX_SPREAD_BID_ASK:
+                            first_fail_gate = "liquidity"
+                        elif mid_credit < min_credit_req:
+                            first_fail_gate = "credit_low"
+                        else:
+                            first_fail_gate = "risk_high"
+                        first_fail_msg = (
+                            f"{symbol}: Skipping — No spread across candidate expirations/strikes passed filters "
+                            f"(widest ${short_strike:.2f}/${long_strike:.2f} width=${actual_width:.2f} on {target_exp}: "
+                            f"ba=${spread_ba_width:.2f} (max ${config.MAX_SPREAD_BID_ASK:.2f}), "
+                            f"credit=${mid_credit:.2f} (min ${min_credit_req:.2f}), "
+                            f"max_loss=${max_loss:.0f} (max ${config.MAX_RISK_PER_TRADE:.0f}))."
+                        )
+
+        if first_fail_gate:
+            _bump(first_fail_gate)
+        if first_fail_msg:
+            log.info(first_fail_msg)
         return None
 
     def select_bear_call_spread(
@@ -1149,78 +1220,95 @@ class BullPutBot:
             _bump("no_chain")
             return None
 
-        _, target_exp = sorted(valid_exps)[0]
-        chain = self.tradier.get_option_chain(symbol, target_exp)
-        calls = [o for o in chain if o.get("option_type") == "call" and o.get("greeks")]
-        if not calls:
-            _bump("no_chain")
-            return None
+        first_fail_gate = None
+        for _, target_exp in sorted(valid_exps):
+            chain = self.tradier.get_option_chain(symbol, target_exp)
+            calls = [o for o in chain if o.get("option_type") == "call" and o.get("greeks")]
+            if not calls:
+                if first_fail_gate is None:
+                    first_fail_gate = "no_chain"
+                continue
 
-        atm_call = min(calls, key=lambda x: abs(safe_float(x["strike"]) - spot_price))
-        atm_iv = safe_float(atm_call["greeks"].get("mid_iv"), 0.0)
-        ivr = compute_iv_rank(df_hist, atm_iv)
-        if ivr < config.MIN_IV_RANK:
-            _bump("ivr_low")
-            return None
+            atm_call = min(calls, key=lambda x: abs(safe_float(x["strike"]) - spot_price))
+            atm_iv = safe_float(atm_call["greeks"].get("mid_iv"), 0.0)
+            ivr = compute_iv_rank(df_hist, atm_iv)
+            if ivr < config.MIN_IV_RANK:
+                if first_fail_gate is None:
+                    first_fail_gate = "ivr_low"
+                continue
 
-        short_candidates = []
-        for c in calls:
-            delta = safe_float(c["greeks"].get("delta"), 0.0)
-            if abs(delta - config.BEAR_CALL_TARGET_SHORT_DELTA) <= config.DELTA_TOLERANCE:
-                short_candidates.append((abs(delta - config.BEAR_CALL_TARGET_SHORT_DELTA), c))
-        if not short_candidates:
-            _bump("delta_miss")
-            return None
+            short_candidates = []
+            for c in calls:
+                delta = safe_float(c["greeks"].get("delta"), 0.0)
+                if abs(delta - config.BEAR_CALL_TARGET_SHORT_DELTA) <= config.DELTA_TOLERANCE:
+                    short_candidates.append((abs(delta - config.BEAR_CALL_TARGET_SHORT_DELTA), c))
+            if not short_candidates:
+                if first_fail_gate is None:
+                    first_fail_gate = "delta_miss"
+                continue
 
-        short_call = sorted(short_candidates, key=lambda x: x[0])[0][1]
-        short_strike = safe_float(short_call["strike"])
+            for _, short_call in sorted(short_candidates, key=lambda x: x[0]):
+                short_strike = safe_float(short_call["strike"])
+                s_bid = safe_float(short_call.get("bid"), 0.0)
+                s_ask = safe_float(short_call.get("ask"), 0.0)
+                if s_bid <= 0.0 or s_ask < s_bid:
+                    if first_fail_gate is None:
+                        first_fail_gate = "liquidity"
+                    continue
 
-        long_candidates = []
-        for c in calls:
-            c_strike = safe_float(c["strike"])
-            width = round(c_strike - short_strike, 2)
-            if config.SPREAD_WIDTH_MIN <= width <= config.SPREAD_WIDTH_MAX:
-                long_candidates.append((width, c))
-        if not long_candidates:
-            _bump("no_width")
-            return None
+                long_candidates = []
+                for c in calls:
+                    c_strike = safe_float(c["strike"])
+                    width = round(c_strike - short_strike, 2)
+                    if config.SPREAD_WIDTH_MIN <= width <= config.SPREAD_WIDTH_MAX:
+                        long_candidates.append((width, c))
+                if not long_candidates:
+                    if first_fail_gate is None:
+                        first_fail_gate = "no_width"
+                    continue
 
-        widest_fail_gate = None
-        for actual_width, long_call in sorted(long_candidates, key=lambda x: x[0], reverse=True):
-            spread_bid = safe_float(short_call.get("bid")) - safe_float(long_call.get("ask"))
-            spread_ask = safe_float(short_call.get("ask")) - safe_float(long_call.get("bid"))
-            spread_ba_width = round(spread_ask - spread_bid, 2)
-            mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
-            min_credit_req = round(actual_width * config.MIN_CREDIT_PCT_OF_WIDTH, 2)
-            max_loss = round((actual_width - mid_credit) * 100.0, 2)
+                for actual_width, long_call in sorted(long_candidates, key=lambda x: x[0], reverse=True):
+                    l_bid = safe_float(long_call.get("bid"), 0.0)
+                    l_ask = safe_float(long_call.get("ask"), 0.0)
+                    if l_ask <= 0.0 or l_ask < l_bid:
+                        if first_fail_gate is None:
+                            first_fail_gate = "liquidity"
+                        continue
 
-            if (
-                spread_ba_width <= config.MAX_SPREAD_BID_ASK
-                and mid_credit >= min_credit_req
-                and max_loss <= config.MAX_RISK_PER_TRADE
-            ):
-                return {
-                    "symbol": symbol,
-                    "expiration": target_exp,
-                    "short_call": short_call,
-                    "long_call": long_call,
-                    "spread_width": actual_width,
-                    "mid_credit": mid_credit,
-                    "spread_ba_width": spread_ba_width,
-                    "max_loss": max_loss,
-                    "ivr": ivr,
-                }
+                    spread_bid = s_bid - l_ask
+                    spread_ask = s_ask - l_bid
+                    spread_ba_width = round(spread_ask - spread_bid, 2)
+                    mid_credit = round((spread_bid + spread_ask) / 2.0, 2)
+                    min_credit_req = round(actual_width * config.MIN_CREDIT_PCT_OF_WIDTH, 2)
+                    max_loss = round((actual_width - mid_credit) * 100.0, 2)
 
-            if widest_fail_gate is None:
-                if spread_ba_width > config.MAX_SPREAD_BID_ASK:
-                    widest_fail_gate = "liquidity"
-                elif mid_credit < min_credit_req:
-                    widest_fail_gate = "credit_low"
-                else:
-                    widest_fail_gate = "risk_high"
+                    if (
+                        spread_ba_width <= config.MAX_SPREAD_BID_ASK
+                        and mid_credit >= min_credit_req
+                        and max_loss <= config.MAX_RISK_PER_TRADE
+                    ):
+                        return {
+                            "symbol": symbol,
+                            "expiration": target_exp,
+                            "short_call": short_call,
+                            "long_call": long_call,
+                            "spread_width": actual_width,
+                            "mid_credit": mid_credit,
+                            "spread_ba_width": spread_ba_width,
+                            "max_loss": max_loss,
+                            "ivr": ivr,
+                        }
 
-        if widest_fail_gate:
-            _bump(widest_fail_gate)
+                    if first_fail_gate is None:
+                        if spread_ba_width > config.MAX_SPREAD_BID_ASK:
+                            first_fail_gate = "liquidity"
+                        elif mid_credit < min_credit_req:
+                            first_fail_gate = "credit_low"
+                        else:
+                            first_fail_gate = "risk_high"
+
+        if first_fail_gate:
+            _bump(first_fail_gate)
         return None
 
     # --------------------------------------------------------------------------
@@ -1463,8 +1551,19 @@ class BullPutBot:
             if not q_short or not q_long:
                 continue
 
-            close_ask = safe_float(q_short.get("ask")) - safe_float(q_long.get("bid"))
-            close_bid = safe_float(q_short.get("bid")) - safe_float(q_long.get("ask"))
+            s_bid = safe_float(q_short.get("bid"), 0.0)
+            s_ask = safe_float(q_short.get("ask"), 0.0)
+            l_bid = safe_float(q_long.get("bid"), 0.0)
+            l_ask = safe_float(q_long.get("ask"), 0.0)
+            if s_ask <= 0.0 or (l_bid <= 0.0 and l_ask <= 0.0):
+                log.warning(
+                    f"{sym}: Skipping exit valuation due to stale/zero leg quotes "
+                    f"(short={s_bid:.2f}/{s_ask:.2f}, long={l_bid:.2f}/{l_ask:.2f})."
+                )
+                continue
+
+            close_ask = s_ask - l_bid
+            close_bid = s_bid - l_ask
             close_mid = round((close_ask + close_bid) / 2.0, 2)
             stop_trigger = pos["entry_credit"] * config.STOP_LOSS_MULTIPLE
             dte_remaining = (datetime.strptime(pos["expiration"], "%Y-%m-%d").date() - today).days
@@ -1824,10 +1923,19 @@ class BullPutBot:
             if veto:
                 funnel["ai_veto"] += 1
                 log.info(f"{sym}: Gemini NEWS VETO — {news_reason}")
-                self.db.log_journal(
-                    "VETO_NEWS", sym, sector, candidate["expiration"],
-                    rsi=rsi, ivr=candidate["ivr"], notes=news_reason
-                )
+                if not hasattr(self, "veto_logged_keys"):
+                    self.veto_logged_keys = set()
+                macro_bucket = self.db.current_macro_bucket()
+                self.veto_logged_keys = {k for k in self.veto_logged_keys if k[0] == macro_bucket}
+                veto_key = (macro_bucket, sym, news_reason)
+                if veto_key not in self.veto_logged_keys:
+                    self.veto_logged_keys.add(veto_key)
+                    self.db.log_journal(
+                        "VETO_NEWS", sym, sector, candidate["expiration"],
+                        short_symbol=candidate["short_put"]["symbol"],
+                        long_symbol=candidate["long_put"]["symbol"],
+                        rsi=rsi, ivr=candidate["ivr"], notes=news_reason
+                    )
                 continue
 
             approved, review_reason = self.ai.review_trade_setup(candidate, spot, sma_200, rsi)
@@ -1836,6 +1944,8 @@ class BullPutBot:
                 log.info(f"{sym}: Gemini SETUP REJECTED — {review_reason}")
                 self.db.log_journal(
                     "VETO_SETUP", sym, sector, candidate["expiration"],
+                    short_symbol=candidate["short_put"]["symbol"],
+                    long_symbol=candidate["long_put"]["symbol"],
                     rsi=rsi, ivr=candidate["ivr"], notes=review_reason
                 )
                 continue

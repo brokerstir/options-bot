@@ -28,11 +28,11 @@ MAX_SPREAD_BID_ASK = 1.25 if IS_SANDBOX else 0.25  # Delayed-quote tolerance iso
 
 # Entry Technical & Volatility Thresholds
 RSI_PERIOD = 14
-RSI_OVERSOLD_THRESHOLD = 42.0     # Trigger on healthy pullbacks in uptrends (Spot > SMA200)
+RSI_OVERSOLD_THRESHOLD = 46.0     # Trigger on healthy pullbacks in uptrends (Spot > SMA200)
 SMA200_ATR_BUFFER_MULT = 0.5      # Require Spot >= SMA200 + 0.5 * ATR14
 SMA200_SLOPE_LOOKBACK = 5         # Require SMA200_today >= SMA200_5d_ago
 REQUIRE_SHORT_BELOW_SMA200 = False # Filter candidate short puts to strike <= SMA200
-MIN_IV_RANK = 30.0                # Require elevated option premiums (252d HV percentile >= 30)
+MIN_IV_RANK = 20.0                # Require elevated option premiums (252d HV percentile >= 20)
 TARGET_DTE_MIN = 30
 TARGET_DTE_MAX = 45
 TARGET_SHORT_DELTA = -0.25        # ~75% probability of expiring OTM
@@ -40,7 +40,7 @@ DELTA_TOLERANCE = 0.06            # Accept short puts between -0.19 and -0.31 de
 
 # Bear Call Credit Spread Shadow Mode (Log-Only Validation on Downtrending ETFs below SMA200)
 BEAR_CALL_SHADOW_ENABLED = True   # Strictly log-only; NEVER places live or paper orders
-BEAR_CALL_RSI_OVERBOUGHT = 58.0   # Trigger shadow Bear Call on bounces in downtrends (Spot < SMA200)
+BEAR_CALL_RSI_OVERBOUGHT = 54.0   # Trigger shadow Bear Call on bounces in downtrends (Spot < SMA200)
 BEAR_CALL_TARGET_SHORT_DELTA = 0.25  # ~75% probability of expiring OTM (+0.19 to +0.31 call delta)
 
 # Market Circuit Breaker (Blocks entries if SPY or QQQ drops > 1.5x 14-day ATR)
@@ -54,8 +54,8 @@ TIME_STOP_DTE = 21                # Close any remaining position at 21 DTE befor
 
 # Execution & Walking Loop
 WALK_INTERVAL_SECONDS = 10
-WALK_STEP_DOLLARS = 0.01
-MAX_SLIPPAGE_FROM_MID = 0.15      # Set to 0.15 for Sandbox delayed quotes; tighten to 0.06 in Production
+WALK_STEP_DOLLARS = 0.02 if IS_SANDBOX else 0.01
+MAX_SLIPPAGE_FROM_MID = 0.25 if IS_SANDBOX else 0.06  # Delayed-quote walking room isolated to Sandbox
 EXIT_MAX_CHASE = 0.25             # Risk exits walk the debit up to close_cost + $0.25 before re-trying next scan
 
 # Option chains on these underlyings quote in $0.05 increments; limits must be nickel-rounded
