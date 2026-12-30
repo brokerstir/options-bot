@@ -649,9 +649,14 @@ def run_portfolio_simulation(
                 exit_reason = "TAKE_PROFIT"
             else:
                 stop_confirmed = False
+                req_sl_confirm = (
+                    params.bear_sl_confirm_days
+                    if pos.strategy == "BEAR_CALL"
+                    else params.sl_confirm_days
+                )
                 if spread_val >= sl_trigger - 1e-9:
                     pos.stop_breaches += 1
-                    if pos.stop_breaches >= params.sl_confirm_days:
+                    if pos.stop_breaches >= req_sl_confirm:
                         stop_confirmed = True
                 else:
                     pos.stop_breaches = 0
@@ -729,6 +734,7 @@ def run_portfolio_simulation(
                 for p in open_positions:
                     active_corr_counts[p.corr_group] = active_corr_counts.get(p.corr_group, 0) + 1
 
+                bear_allowed_syms = set(getattr(config, "BEAR_CALL_ALLOWED_SYMBOLS", config.ALL_TICKERS))
                 qualified: list[SpreadCandidate] = []
                 for sym in config.ALL_TICKERS:
                     sector = config.TICKER_TO_SECTOR[sym]
@@ -758,9 +764,10 @@ def run_portfolio_simulation(
                             if cand is not None:
                                 qualified.append(cand)
 
-                    # Bear Call setup check: Spot <= SMA200 - 0.5*ATR14, falling SMA200, RSI >= threshold
+                    # Bear Call setup check: Spot <= SMA200 - 0.5*ATR14, falling SMA200, RSI >= threshold (whitelisted ETFs)
                     if (
                         can_scan_bear
+                        and sym in bear_allowed_syms
                         and bar.ivr is not None
                         and bar.spot <= bar.sma200 - params.sma_atr_buffer * bar.atr14_prior
                     ):
@@ -967,7 +974,7 @@ def print_backtest_report(
     )
     print(
         f"  Exits : TP {params.tp_pct:.0%} credit | SL {params.sl_mult:.1f}x credit "
-        f"({params.sl_confirm_days}-day confirm) | Time Stop <= {params.time_stop_dte} DTE | "
+        f"(BP {params.sl_confirm_days}d / BC {params.bear_sl_confirm_days}d confirm) | Time Stop <= {params.time_stop_dte} DTE | "
         f"Caps: {params.max_open} open, {params.max_per_corr}/corr, {params.max_per_day}/day"
     )
     print(sep)
@@ -1159,7 +1166,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-per-day", type=int, default=config.MAX_NEW_ENTRIES_PER_DAY, help="Max new spread entries per day")
     parser.add_argument("--tp-pct", type=float, default=config.TAKE_PROFIT_PCT, help="Take-profit fraction of initial credit (0.50 = 50%%)")
     parser.add_argument("--sl-mult", type=float, default=config.STOP_LOSS_MULTIPLE, help="Stop-loss spread multiple of initial credit (2.0 = 2.0x)")
-    parser.add_argument("--sl-confirm-days", type=int, default=config.STOP_LOSS_CONFIRM_SCANS, help="Consecutive daily closes >= SL required to exit (1 or 2)")
+    parser.add_argument("--sl-confirm-days", type=int, default=config.STOP_LOSS_CONFIRM_SCANS, help="Bull Put consecutive daily closes >= SL required to exit")
+    parser.add_argument(
+        "--bear-sl-confirm-days",
+        type=int,
+        default=getattr(config, "BEAR_CALL_STOP_LOSS_CONFIRM_SCANS", 1),
+        help="Bear Call consecutive daily closes >= SL required to exit (default: 1)",
+    )
     parser.add_argument("--time-stop-dte", type=int, default=config.TIME_STOP_DTE, help="Close remaining spreads when calendar DTE <= this threshold")
     parser.add_argument("--risk-free-rate", type=float, default=0.04, help="Annualized risk-free rate r for Black-Scholes (default: 0.04)")
     parser.add_argument("--put-skew", type=float, default=1.10, help="Volatility skew multiplier applied to 20d HV for OTM puts (default: 1.10)")
@@ -1183,8 +1196,9 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(f"--end-date ({params.end_date}) must be >= --start-date ({params.start_date}).")
 
     t0 = time.perf_counter()
+    fetch_symbols = list(dict.fromkeys(list(config.ALL_TICKERS) + ["SPY", "QQQ"]))
     histories = load_or_fetch_histories(
-        symbols=config.ALL_TICKERS,
+        symbols=fetch_symbols,
         cache_dir=cache_dir,
         start_date=start_dt,
         refresh_cache=params.refresh_cache,

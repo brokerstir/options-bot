@@ -19,8 +19,8 @@ TRADIER_DATA_BASE_URL = os.getenv("TRADIER_DATA_BASE_URL", "").strip().rstrip("/
 # Account & Risk Guardrails ($5,000 baseline)
 STARTING_CAPITAL = 5000.00
 KILL_SWITCH_EQUITY = 4250.00      # Hard halt if account drops 15%
-MAX_OPEN_POSITIONS = 3            # Max concurrent spreads (~$1,100-$1,215 max total risk)
-MAX_RISK_PER_TRADE = 405.00       # Max risk per 1-lot spread (<= $405 on up to $5-wide spread)
+MAX_OPEN_POSITIONS = 3            # Max concurrent spreads (<= $750 / 15% max simultaneous risk)
+MAX_RISK_PER_TRADE = 250.00       # Max risk per 1-lot spread (<= $250 = 5% of $5,000 baseline)
 SPREAD_WIDTH_MIN = 2.00           # Minimum protective put distance below short put ($2.00)
 SPREAD_WIDTH_MAX = 5.00           # Maximum / target protective put distance below short put ($5.00)
 MIN_CREDIT_PCT_OF_WIDTH = 0.15    # Require credit >= 15% of actual spread width
@@ -38,18 +38,29 @@ TARGET_DTE_MAX = 45
 TARGET_SHORT_DELTA = -0.25        # ~75% probability of expiring OTM
 DELTA_TOLERANCE = 0.06            # Accept short puts between -0.19 and -0.31 delta
 
-# Bear Call Credit Spread Shadow Mode (Log-Only Validation on Downtrending ETFs below SMA200)
-BEAR_CALL_SHADOW_ENABLED = True   # Strictly log-only; NEVER places live or paper orders
-BEAR_CALL_RSI_OVERBOUGHT = 54.0   # Trigger shadow Bear Call on bounces in downtrends (Spot < SMA200)
+# Bear Call Credit Spreads (Live Execution in Sandbox; Shadow Fallback Otherwise)
+ENABLE_LIVE_BEAR_CALLS = True if IS_SANDBOX else False
+BEAR_CALL_SHADOW_ENABLED = True   # Fallback log for non-whitelisted symbols, prod mode, or post-daily-cap signals
+BEAR_CALL_RSI_OVERBOUGHT = 54.0   # Trigger Bear Call on bounces in downtrends (Spot <= SMA200 - 0.5*ATR14)
 BEAR_CALL_TARGET_SHORT_DELTA = 0.25  # ~75% probability of expiring OTM (+0.19 to +0.31 call delta)
+BEAR_CALL_ALLOWED_SYMBOLS = (
+    "SPY", "IWM",
+    "XLF", "KRE", "XLB",
+    "XLE", "GLD", "SLV", "GDX",
+    "TLT", "IEF", "XLV",
+    "XLP",
+    "HYG", "XLRE",
+    "EFA", "EEM", "FXI",
+)
 
-# Market Circuit Breaker (Blocks entries if SPY or QQQ drops > 1.5x 14-day ATR)
+# Market Circuit Breaker (Blocks entries if SPY or QQQ moves > 1.5x 14-day ATR against direction)
 MARKET_ATR_MULTIPLIER = 1.5
 
 # Exit Rules
 TAKE_PROFIT_PCT = 0.50            # Close at 50% of max profit
 STOP_LOSS_MULTIPLE = 2.0          # Close if spread mid-price reaches 2.0x initial credit (100% loss)
-STOP_LOSS_CONFIRM_SCANS = 2       # Require 2 consecutive scan confirmations before stop-loss exit
+STOP_LOSS_CONFIRM_SCANS = 2       # Bull Puts: require 2 consecutive scan confirmations before stop-loss exit
+BEAR_CALL_STOP_LOSS_CONFIRM_SCANS = 1  # Bear Calls: 1-scan stop-loss cut to cap bear-rally drawdowns
 TIME_STOP_DTE = 21                # Close any remaining position at 21 DTE before late-cycle gamma acceleration
 
 # Execution & Walking Loop
@@ -103,17 +114,18 @@ ENTRY_END_TIME = time(15, 30)     # Stop opening new trades 30 mins before close
 EXIT_START_TIME = time(9, 35)
 EXIT_END_TIME = time(15, 55)
 
-# 26 High-Liquidity Optionable ETFs Grouped by Macro/Sector Bucket (Max 1 active trade per bucket)
+# 22 High-Liquidity Optionable ETFs Grouped by Macro/Sector Bucket (Max 1 active trade per bucket)
+# Pruned 10-year structural underperformers: QQQ, XLY, XLI, XLU
 WATCHLIST_BY_SECTOR = {
-    "Broad_Index": ["SPY", "QQQ", "IWM"],              # Deepest liquidity in the world ($0.01-$0.05 spreads)
-    "Semiconductors": ["SMH", "SOXX"],                 # High-beta tech leaders with rich option premiums
-    "Tech_Growth": ["XLK", "XLY", "XLC"],              # Mega-cap Tech, Consumer Discretionary, Comm Services
-    "Cyclicals_Value": ["XLF", "KRE", "XLI", "XLB"],   # Financials, Regional Banks, Industrials, Materials
-    "Commodities_Energy": ["XLE", "GLD", "SLV", "GDX"],# Energy, Gold, Silver, Gold Miners
-    "Rates_Defensive": ["TLT", "IEF", "XLV"],          # Treasuries & Healthcare (low equity beta)
-    "Defensive_Equities": ["XLP", "XLU"],              # Consumer Staples & Utilities (defensive uptrends)
-    "Credit_RealEstate": ["HYG", "XLRE"],              # High Yield Credit & Real Estate REITs
-    "International": ["EFA", "EEM", "FXI"],            # Developed ex-US, Emerging Markets, China Large-Cap
+    "Broad_Index": ["SPY", "IWM"],                      # Core U.S. large-cap & small-cap index liquidity
+    "Semiconductors": ["SMH", "SOXX"],                  # High-beta chip leaders with rich option premiums
+    "Tech_Growth": ["XLK", "XLC"],                      # Mega-cap Tech & Communication Services
+    "Cyclicals_Value": ["XLF", "KRE", "XLB"],           # Financials, Regional Banks, Materials
+    "Commodities_Energy": ["XLE", "GLD", "SLV", "GDX"], # Energy, Gold, Silver, Gold Miners
+    "Rates_Defensive": ["TLT", "IEF", "XLV"],           # Treasuries & Healthcare (low equity beta)
+    "Defensive_Equities": ["XLP"],                      # Consumer Staples
+    "Credit_RealEstate": ["HYG", "XLRE"],               # High Yield Credit & Real Estate REITs
+    "International": ["EFA", "EEM", "FXI"],             # Developed ex-US, Emerging Markets, China Large-Cap
 }
 
 TICKER_TO_SECTOR = {
@@ -125,7 +137,6 @@ ALL_TICKERS = list(TICKER_TO_SECTOR.keys())
 
 # Cross-Bucket Correlation Caps & Daily Entry Pace
 CORRELATION_GROUPS = {
-    "QQQ": "US_Tech_Growth",
     "SMH": "US_Tech_Growth",
     "SOXX": "US_Tech_Growth",
     "XLK": "US_Tech_Growth",

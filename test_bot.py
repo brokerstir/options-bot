@@ -21,6 +21,7 @@ class TestEnvironmentGuardrails(unittest.TestCase):
         with patch.dict(os.environ, {"TRADIER_ENV": "prod"}):
             importlib.reload(config)
             self.assertFalse(config.IS_SANDBOX)
+            self.assertFalse(config.ENABLE_LIVE_BEAR_CALLS)
             self.assertEqual(config.MAX_SPREAD_BID_ASK, 0.25)
             self.assertEqual(config.MAX_SLIPPAGE_FROM_MID, 0.06)
             self.assertEqual(config.WALK_STEP_DOLLARS, 0.01)
@@ -29,6 +30,7 @@ class TestEnvironmentGuardrails(unittest.TestCase):
         with patch.dict(os.environ, {"TRADIER_ENV": "sandbox"}):
             importlib.reload(config)
             self.assertTrue(config.IS_SANDBOX)
+            self.assertTrue(config.ENABLE_LIVE_BEAR_CALLS)
             self.assertEqual(config.MAX_SPREAD_BID_ASK, 1.25)
             self.assertEqual(config.MAX_SLIPPAGE_FROM_MID, 0.25)
             self.assertEqual(config.WALK_STEP_DOLLARS, 0.02)
@@ -356,7 +358,7 @@ class TestTier2EntryCorrelationAndCooldown(unittest.TestCase):
         self.assertIsNone(res)
         self.assertTrue(any("strike <= SMA200" in line for line in cm.output))
 
-    def test_qqq_blocked_when_smh_open_in_us_tech_growth(self):
+    def test_xlk_blocked_when_smh_open_in_us_tech_growth(self):
         b = self._make_bot()
         # SMH is already open (from yesterday so daily entry cap isn't hit)
         b.db.add_spread({
@@ -364,24 +366,24 @@ class TestTier2EntryCorrelationAndCooldown(unittest.TestCase):
             "sector": "Semiconductors",
             "expiration": "2027-01-22",
             "short_symbol": "SMH270122P00220000",
-            "long_symbol": "SMH270122P00215000",
-            "spread_width": 5.0,
+            "long_symbol": "SMH270122P00217000",
+            "spread_width": 3.0,
             "quantity": 1,
-            "entry_credit": 1.00,
+            "entry_credit": 0.70,
             "tp_order_id": "TP_SMH",
             "opened_at": "2026-12-10T10:15:00-05:00",
             "entry_rsi": 35.0,
             "entry_ivr": 55.0,
             "ai_notes": "ok",
         })
-        b.tradier.get_quotes.return_value = {"QQQ": {"last": 500.0}}
+        b.tradier.get_quotes.return_value = {"XLK": {"last": 230.0}}
         b.get_daily_history = MagicMock()
         b.select_bull_put_spread = MagicMock()
 
-        with patch.object(config, "ALL_TICKERS", ["QQQ"]):
+        with patch.object(config, "ALL_TICKERS", ["XLK"]):
             b.scan_for_entries()
 
-        # QQQ belongs to US_Tech_Growth (same correlation group as SMH), so it must be blocked before history/chain calls
+        # XLK belongs to US_Tech_Growth (same correlation group as SMH), so it must be blocked before history/chain calls
         b.get_daily_history.assert_not_called()
         b.select_bull_put_spread.assert_not_called()
 
@@ -498,11 +500,12 @@ class TestDirectionalCircuitBreakerAndFunnel(unittest.TestCase):
         self.assertEqual(config.MIN_IV_RANK, 20.0)
         self.assertEqual(config.BEAR_CALL_RSI_OVERBOUGHT, 54.0)
         self.assertFalse(config.REQUIRE_SHORT_BELOW_SMA200)
-        self.assertEqual(config.MAX_RISK_PER_TRADE, 405.00)
+        self.assertEqual(config.MAX_RISK_PER_TRADE, 250.00)
         self.assertEqual(config.MAX_NEW_ENTRIES_PER_DAY, 1)
         self.assertEqual(config.STOP_LOSS_CONFIRM_SCANS, 2)
+        self.assertEqual(config.BEAR_CALL_STOP_LOSS_CONFIRM_SCANS, 1)
         self.assertEqual(config.TIME_STOP_DTE, 21)
-        self.assertEqual(config.CORRELATION_GROUPS.get("QQQ"), "US_Tech_Growth")
+        self.assertNotIn("QQQ", config.CORRELATION_GROUPS)
         self.assertEqual(config.CORRELATION_GROUPS.get("SMH"), "US_Tech_Growth")
 
     def test_funnel_summary_logging_reports_all_gates_cleanly(self):
@@ -511,26 +514,26 @@ class TestDirectionalCircuitBreakerAndFunnel(unittest.TestCase):
 
         # 1. SPY: below SMA200 (spot 90 vs ~100)
         df_below = self._make_history_df([100.0] * 210, atr_range=1.0)
-        # 2. XLY: above SMA200+ATR, but falling SMA200 (early bars high 120, later bars 100, spot 110)
+        # 2. XLC: above SMA200+ATR, but falling SMA200 (early bars high 130, later bars 100, spot 105)
         closes_falling = [130.0] * 10 + [100.0] * 200
         df_falling = self._make_history_df(closes_falling, atr_range=1.0)
-        # 3. XLF: rising SMA200, above SMA200+ATR, high RSI (> 42) with realistic alternating moves
+        # 3. XLF: rising SMA200, above SMA200+ATR, high RSI (> 46) with realistic alternating moves
         closes_high_rsi = [90.0 + 0.1 * i + (0.3 if i % 2 == 0 else -0.1) for i in range(210)]
         df_high_rsi = self._make_history_df(closes_high_rsi, atr_range=1.0)
-        # 4. XLV: rising SMA200, above SMA200+ATR, oversold RSI (<= 42), passes chain -> AI news veto
+        # 4. XLV: rising SMA200, above SMA200+ATR, oversold RSI (<= 46), passes chain -> AI news veto
         closes_oversold = [100.0 + 0.2 * i for i in range(200)] + [142.0, 140.0, 138.0, 136.0, 135.0, 134.0, 133.0, 132.5, 132.0, 131.5]
         df_oversold = self._make_history_df(closes_oversold, atr_range=1.0)
 
         hist_map = {
             "SPY": df_below,
-            "XLY": df_falling,
+            "XLC": df_falling,
             "XLF": df_high_rsi,
             "XLV": df_oversold,
         }
         b.get_daily_history = MagicMock(side_effect=lambda sym: hist_map[sym])
         b.tradier.get_quotes.return_value = {
             "SPY": {"last": 90.0},
-            "XLY": {"last": 105.0},
+            "XLC": {"last": 105.0},
             "XLF": {"last": 115.0},
             "XLV": {"last": 131.0},
         }
@@ -538,15 +541,20 @@ class TestDirectionalCircuitBreakerAndFunnel(unittest.TestCase):
             "symbol": "XLV",
             "expiration": "2027-01-22",
             "short_put": {"symbol": "XLV270122P00125000", "strike": 125.0, "greeks": {"delta": -0.25}},
-            "long_put": {"symbol": "XLV270122P00120000", "strike": 120.0},
-            "spread_width": 5.0,
-            "mid_credit": 1.00,
+            "long_put": {"symbol": "XLV270122P00122000", "strike": 122.0},
+            "spread_width": 3.0,
+            "mid_credit": 0.65,
             "ivr": 55.0,
         }
         b.select_bull_put_spread = MagicMock(return_value=fake_candidate)
         b.ai.should_veto_news.return_value = (True, "Macro halt test")
 
-        with patch.object(config, "ALL_TICKERS", ["SPY", "XLY", "XLF", "XLV"]), self.assertLogs("BullPutBot", level="INFO") as cm:
+        with (
+            patch.object(config, "ALL_TICKERS", ["SPY", "XLC", "XLF", "XLV"]),
+            patch.object(config, "ENABLE_LIVE_BEAR_CALLS", False),
+            patch.object(config, "BEAR_CALL_SHADOW_ENABLED", False),
+            self.assertLogs("BullPutBot", level="INFO") as cm,
+        ):
             b.scan_for_entries()
 
         funnel_lines = [line for line in cm.output if "Heartbeat Scan Funnel" in line]
@@ -653,11 +661,19 @@ class TestPhase3UpgradesAndBearCallShadow(unittest.TestCase):
         self.assertGreaterEqual(ivr, 70.0)
 
     def test_expanded_watchlist_and_config_integrity(self):
-        self.assertEqual(len(config.ALL_TICKERS), 26)
+        self.assertEqual(len(config.ALL_TICKERS), 22)
+        for pruned in ("XLY", "QQQ", "XLI", "XLU"):
+            self.assertNotIn(pruned, config.ALL_TICKERS)
+            self.assertNotIn(pruned, config.CORRELATION_GROUPS)
+        for cash_cow in ("IWM", "GLD", "TLT", "FXI", "SMH", "GDX"):
+            self.assertIn(cash_cow, config.ALL_TICKERS)
         self.assertEqual(config.MIN_IV_RANK, 20.0)
         self.assertTrue(config.BEAR_CALL_SHADOW_ENABLED)
         self.assertEqual(config.BEAR_CALL_RSI_OVERBOUGHT, 54.0)
         self.assertEqual(config.CORRELATION_GROUPS.get("XLC"), "US_Tech_Growth")
+        self.assertTrue(set(config.BEAR_CALL_ALLOWED_SYMBOLS).issubset(set(config.ALL_TICKERS)))
+        for excluded_bc in ("SMH", "SOXX", "XLK", "XLC"):
+            self.assertNotIn(excluded_bc, config.BEAR_CALL_ALLOWED_SYMBOLS)
         for sym in config.ALL_TICKERS:
             self.assertIn(sym, config.TICKER_NEWS_QUERY, f"Missing TICKER_NEWS_QUERY for {sym}")
 
@@ -748,10 +764,14 @@ class TestPhase3UpgradesAndBearCallShadow(unittest.TestCase):
         b.tradier.get_expirations.return_value = [exp_str]
         b.tradier.get_option_chain.return_value = [
             {"symbol": "IWM270127C00105000", "option_type": "call", "strike": 105.0, "bid": 1.30, "ask": 1.40, "greeks": {"delta": 0.25, "mid_iv": 0.45}},
-            {"symbol": "IWM270127C00110000", "option_type": "call", "strike": 110.0, "bid": 0.25, "ask": 0.35, "greeks": {"delta": 0.10, "mid_iv": 0.45}},
+            {"symbol": "IWM270127C00108000", "option_type": "call", "strike": 108.0, "bid": 0.45, "ask": 0.55, "greeks": {"delta": 0.14, "mid_iv": 0.45}},
         ]
 
-        with patch.object(config, "ALL_TICKERS", ["IWM"]), self.assertLogs("BullPutBot", level="INFO") as cm:
+        with (
+            patch.object(config, "ALL_TICKERS", ["IWM"]),
+            patch.object(config, "ENABLE_LIVE_BEAR_CALLS", False),
+            self.assertLogs("BullPutBot", level="INFO") as cm,
+        ):
             b.scan_for_entries()
             # Run a second scan to confirm deduplication in trade_journal.csv
             b.scan_for_entries()
@@ -954,34 +974,49 @@ class TestPhase4MacroTuningAndBugFixes(unittest.TestCase):
     def test_walk_and_fill_spread_uses_sandbox_room_and_respects_max_risk_floor(self):
         b, _ = self._make_bot()
         b.tradier.place_multileg_order.return_value = "ORD50"
-        b._walk_limit_order = MagicMock(return_value=1.00)
+        b._walk_limit_order = MagicMock(return_value=0.60)
 
-        # $5-wide spread with mid=$1.15 -> mid - $0.25 = $0.90, but $405 max risk floor requires >= $0.95!
-        cand_5w = {
-            "symbol": "XLP",
-            "spread_width": 5.0,
-            "mid_credit": 1.15,
-            "short_put": {"symbol": "XLP270129P00085000", "strike": 85.0},
-            "long_put": {"symbol": "XLP270129P00080000", "strike": 80.0},
-        }
-        with patch.object(config, "MAX_SLIPPAGE_FROM_MID", 0.25):
-            b.walk_and_fill_spread(cand_5w)
-        # bound_price passed to _walk_limit_order must be $0.95 (preserving $405 max risk), NOT $0.90
-        bound_5w = b._walk_limit_order.call_args[0][4]
-        self.assertAlmostEqual(bound_5w, 0.95, places=2)
-
-        # $3-wide spread with mid=$0.85 -> 15% floor = $0.45, mid - $0.25 = $0.60 -> bound = $0.60
-        cand_3w = {
+        # $3-wide Bull Put with mid=$0.65 -> mid - $0.25 = $0.40, 15% floor = $0.45,
+        # but $250 max risk floor requires >= $3.00 - $2.50 = $0.50!
+        cand_3w_bp = {
             "symbol": "XLP",
             "spread_width": 3.0,
-            "mid_credit": 0.85,
+            "mid_credit": 0.65,
             "short_put": {"symbol": "XLP270129P00085000", "strike": 85.0},
             "long_put": {"symbol": "XLP270129P00082000", "strike": 82.0},
         }
         with patch.object(config, "MAX_SLIPPAGE_FROM_MID", 0.25):
-            b.walk_and_fill_spread(cand_3w)
-        bound_3w = b._walk_limit_order.call_args[0][4]
-        self.assertAlmostEqual(bound_3w, 0.60, places=2)
+            b.walk_and_fill_spread(cand_3w_bp)
+        bound_3w_bp = b._walk_limit_order.call_args[0][4]
+        self.assertAlmostEqual(bound_3w_bp, 0.50, places=2)
+
+        # $3-wide Bear Call with mid=$0.65 -> $250 max risk floor also enforces >= $0.50 and tag="bearcallbot"
+        cand_3w_bc = {
+            "strategy": "BEAR_CALL",
+            "symbol": "IWM",
+            "spread_width": 3.0,
+            "mid_credit": 0.65,
+            "short_call": {"symbol": "IWM270129C00205000", "strike": 205.0},
+            "long_call": {"symbol": "IWM270129C00208000", "strike": 208.0},
+        }
+        with patch.object(config, "MAX_SLIPPAGE_FROM_MID", 0.25):
+            b.walk_and_fill_spread(cand_3w_bc)
+        bound_3w_bc = b._walk_limit_order.call_args[0][4]
+        self.assertAlmostEqual(bound_3w_bc, 0.50, places=2)
+        self.assertEqual(b.tradier.place_multileg_order.call_args[1]["tag"], "bearcallbot")
+
+        # $2-wide spread with mid=$0.65 -> 15% floor = $0.30, $250 risk floor < 0, mid - $0.25 = $0.40 -> bound = $0.40
+        cand_2w = {
+            "symbol": "XLP",
+            "spread_width": 2.0,
+            "mid_credit": 0.65,
+            "short_put": {"symbol": "XLP270129P00085000", "strike": 85.0},
+            "long_put": {"symbol": "XLP270129P00083000", "strike": 83.0},
+        }
+        with patch.object(config, "MAX_SLIPPAGE_FROM_MID", 0.25):
+            b.walk_and_fill_spread(cand_2w)
+        bound_2w = b._walk_limit_order.call_args[0][4]
+        self.assertAlmostEqual(bound_2w, 0.40, places=2)
 
     def test_veto_news_deduplicated_within_macro_bucket(self):
         b, journal_path = self._make_bot()
@@ -1028,16 +1063,16 @@ class TestPhase4MacroTuningAndBugFixes(unittest.TestCase):
         df = self._make_history_df(closes, atr_range=1.0)
 
         # Weekly (closer to 37 DTE) has a zero-quote protective leg (must be rejected!),
-        # Monthly has two valid short puts: -0.25 fails credit_low, -0.29 passes cleanly.
+        # Monthly has two valid short puts: -0.25 fails credit_low, -0.29 passes cleanly ($3 width, max risk $195 <= $250).
         weekly_chain = [
             {"symbol": "W_S", "option_type": "put", "strike": 95.0, "bid": 1.00, "ask": 1.10, "greeks": {"delta": -0.25, "mid_iv": 0.90}},
-            {"symbol": "W_L", "option_type": "put", "strike": 90.0, "bid": 0.00, "ask": 0.00, "greeks": {"delta": -0.10, "mid_iv": 0.90}},
+            {"symbol": "W_L", "option_type": "put", "strike": 92.0, "bid": 0.00, "ask": 0.00, "greeks": {"delta": -0.14, "mid_iv": 0.90}},
         ]
         monthly_chain = [
             {"symbol": "M_S1", "option_type": "put", "strike": 95.0, "bid": 0.50, "ask": 0.60, "greeks": {"delta": -0.25, "mid_iv": 0.90}},
             {"symbol": "M_S2", "option_type": "put", "strike": 96.0, "bid": 1.30, "ask": 1.40, "greeks": {"delta": -0.29, "mid_iv": 0.90}},
-            {"symbol": "M_L1", "option_type": "put", "strike": 91.0, "bid": 0.25, "ask": 0.35, "greeks": {"delta": -0.12, "mid_iv": 0.90}},
-            {"symbol": "M_L2", "option_type": "put", "strike": 90.0, "bid": 0.15, "ask": 0.25, "greeks": {"delta": -0.10, "mid_iv": 0.90}},
+            {"symbol": "M_L1", "option_type": "put", "strike": 93.0, "bid": 0.25, "ask": 0.35, "greeks": {"delta": -0.15, "mid_iv": 0.90}},
+            {"symbol": "M_L2", "option_type": "put", "strike": 92.0, "bid": 0.15, "ask": 0.25, "greeks": {"delta": -0.12, "mid_iv": 0.90}},
         ]
         b.tradier.get_option_chain.side_effect = lambda sym, exp: weekly_chain if exp == exp_weekly else monthly_chain
 
@@ -1045,7 +1080,9 @@ class TestPhase4MacroTuningAndBugFixes(unittest.TestCase):
         self.assertIsNotNone(cand)
         self.assertEqual(cand["expiration"], exp_monthly)
         self.assertEqual(cand["short_put"]["symbol"], "M_S2")
+        # M_L2 ($4 width, $285 max risk > $250) is dynamically filtered out; falls back to M_L1 ($3 width, $195 risk)
         self.assertEqual(cand["long_put"]["symbol"], "M_L1")
+        self.assertEqual(cand["spread_width"], 3.0)
 
     def test_manage_exits_skips_stale_zero_long_quote(self):
         b, _ = self._make_bot()
@@ -1083,6 +1120,208 @@ class TestPhase4MacroTuningAndBugFixes(unittest.TestCase):
         flat = pd.Series([100.0] * 30)
         rsi_flat = bot.compute_rsi(flat, 14)
         self.assertEqual(rsi_flat, 50.0)
+
+
+class TestLiveBearCallsAndAsymmetricStopLoss(unittest.TestCase):
+    def _make_history_df(self, closes, atr_range=1.5):
+        return pd.DataFrame({
+            "open": closes,
+            "high": [c + atr_range / 2.0 for c in closes],
+            "low": [c - atr_range / 2.0 for c in closes],
+            "close": closes,
+            "volume": [1_000_000] * len(closes),
+        })
+
+    def _make_downtrend_df(self):
+        # Confirmed downtrend below falling SMA200 (~110) with an overbought bounce (RSI >= 54)
+        closes = [130.0 - 0.2 * i + (0.6 if i % 2 == 0 else -0.6) for i in range(195)] + [
+            86.0, 87.5, 89.0, 90.5, 92.0, 93.5, 95.0, 96.5, 98.0, 99.0
+        ]
+        return self._make_history_df(closes, atr_range=1.5)
+
+    def _make_bot(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db_path = os.path.join(tmpdir.name, "live_bc.db")
+        journal_path = os.path.join(tmpdir.name, "journal.csv")
+
+        p_journal = patch.object(bot, "JOURNAL_FILE", journal_path)
+        p_journal.start()
+        self.addCleanup(p_journal.stop)
+
+        b = bot.BullPutBot.__new__(bot.BullPutBot)
+        b.db = bot.StateDB(db_path=db_path)
+        b.tradier = MagicMock()
+        b.ai = MagicMock()
+        b.scan_count = 0
+        b.history_cache = {}
+        b.stop_breach_counts = {}
+        b.shadow_logged_today = set()
+        b.veto_logged_keys = set()
+        b.market_circuit_breaker_tripped = MagicMock(return_value=False)
+        return b, journal_path
+
+    def test_live_bear_call_executes_when_enabled_and_whitelisted(self):
+        b, journal_path = self._make_bot()
+        df_bear = self._make_downtrend_df()
+        exp_str = (bot.today_et() + timedelta(days=37)).strftime("%Y-%m-%d")
+
+        b.get_daily_history = MagicMock(return_value=df_bear)
+        b.tradier.get_quotes.return_value = {
+            "FXI": {"last": 100.0, "prevclose": 99.0},
+            "SPY": {"last": 700.0, "prevclose": 700.0},
+            "QQQ": {"last": 600.0, "prevclose": 600.0},
+        }
+        b.tradier.get_expirations.return_value = [exp_str]
+        b.tradier.get_option_chain.return_value = [
+            {"symbol": "FXI270127C00105000", "option_type": "call", "strike": 105.0, "bid": 1.25, "ask": 1.35, "greeks": {"delta": 0.25, "mid_iv": 0.45}},
+            {"symbol": "FXI270127C00108000", "option_type": "call", "strike": 108.0, "bid": 0.45, "ask": 0.55, "greeks": {"delta": 0.14, "mid_iv": 0.45}},
+        ]
+        b.ai.should_veto_news.return_value = (False, "No shock")
+        b.ai.review_trade_setup.return_value = (True, "Bear Call structure sound")
+        b.walk_and_fill_spread = MagicMock(return_value=0.80)
+        b.place_take_profit = MagicMock(return_value="TP_BC_1")
+
+        with (
+            patch.object(config, "ALL_TICKERS", ["FXI"]),
+            patch.object(config, "ENABLE_LIVE_BEAR_CALLS", True),
+            patch.object(config, "BEAR_CALL_ALLOWED_SYMBOLS", ("FXI",)),
+        ):
+            b.scan_for_entries()
+
+        b.ai.should_veto_news.assert_called_once_with("FXI", "International", strategy="BEAR_CALL")
+        b.ai.review_trade_setup.assert_called_once()
+        b.walk_and_fill_spread.assert_called_once()
+        b.place_take_profit.assert_called_once_with("FXI", "FXI270127C00105000", "FXI270127C00108000", 0.80, 1)
+
+        spreads = b.db.get_active_spreads()
+        self.assertEqual(len(spreads), 1)
+        self.assertEqual(spreads[0]["symbol"], "FXI")
+        self.assertEqual(spreads[0]["spread_type"], "BEAR_CALL")
+        self.assertEqual(spreads[0]["tp_order_id"], "TP_BC_1")
+        self.assertEqual(b.db.count_entries_today(), 1)
+
+        with open(journal_path, "r") as f:
+            open_rows = [line for line in f.read().splitlines() if ",OPEN," in line]
+        self.assertEqual(len(open_rows), 1)
+        self.assertIn("[BEAR_CALL]", open_rows[0])
+
+    def test_bear_call_falls_back_to_shadow_for_non_whitelisted_or_post_daily_cap(self):
+        b, journal_path = self._make_bot()
+        df_bear = self._make_downtrend_df()
+        exp_str = (bot.today_et() + timedelta(days=37)).strftime("%Y-%m-%d")
+
+        b.get_daily_history = MagicMock(return_value=df_bear)
+        b.tradier.get_quotes.return_value = {
+            "XLK": {"last": 100.0, "prevclose": 99.0},
+            "IWM": {"last": 100.0, "prevclose": 99.0},
+            "SPY": {"last": 700.0, "prevclose": 700.0},
+            "QQQ": {"last": 600.0, "prevclose": 600.0},
+        }
+        b.tradier.get_expirations.return_value = [exp_str]
+
+        def _chain(sym, _exp):
+            return [
+                {"symbol": f"{sym}270127C00105000", "option_type": "call", "strike": 105.0, "bid": 1.25, "ask": 1.35, "greeks": {"delta": 0.25, "mid_iv": 0.45}},
+                {"symbol": f"{sym}270127C00108000", "option_type": "call", "strike": 108.0, "bid": 0.45, "ask": 0.55, "greeks": {"delta": 0.14, "mid_iv": 0.45}},
+            ]
+
+        b.tradier.get_option_chain.side_effect = _chain
+
+        # 1. XLK is excluded from BEAR_CALL_ALLOWED_SYMBOLS -> must log SHADOW_NOT_WHITELISTED without orders/AI
+        with (
+            patch.object(config, "ALL_TICKERS", ["XLK"]),
+            patch.object(config, "ENABLE_LIVE_BEAR_CALLS", True),
+            patch.object(config, "BEAR_CALL_SHADOW_ENABLED", True),
+        ):
+            b.scan_for_entries()
+
+        b.ai.should_veto_news.assert_not_called()
+        b.tradier.place_multileg_order.assert_not_called()
+        self.assertEqual(b.db.get_active_spreads(), [])
+
+        # 2. Simulate MAX_NEW_ENTRIES_PER_DAY already hit today -> whitelisted IWM falls back to SHADOW_CAP_FALLBACK
+        b.db.log_journal("OPEN", "GLD", "Commodities_Energy", exp_str, "GLD_S", "GLD_L", 40.0, 50.0, 0.75)
+        self.assertEqual(b.db.count_entries_today(), 1)
+
+        with (
+            patch.object(config, "ALL_TICKERS", ["IWM"]),
+            patch.object(config, "ENABLE_LIVE_BEAR_CALLS", True),
+            patch.object(config, "BEAR_CALL_SHADOW_ENABLED", True),
+        ):
+            b.scan_for_entries()
+
+        b.ai.should_veto_news.assert_not_called()
+        b.tradier.place_multileg_order.assert_not_called()
+
+        with open(journal_path, "r") as f:
+            contents = f.read()
+        self.assertIn("SHADOW_NOT_WHITELISTED", contents)
+        self.assertIn("SHADOW_CAP_FALLBACK", contents)
+
+    def test_asymmetric_stop_loss_confirmation_bull_put_2_scans_vs_bear_call_1_scan(self):
+        b, _ = self._make_bot()
+        exp_str = (bot.today_et() + timedelta(days=35)).strftime("%Y-%m-%d")
+
+        # Add 1 Bull Put (XLV, P) and 1 Bear Call (IWM, C), each with entry_credit=0.60 -> stop_trigger=1.20
+        b.db.add_spread({
+            "symbol": "XLV",
+            "sector": "Rates_Defensive",
+            "expiration": exp_str,
+            "short_symbol": "XLV270122P00140000",
+            "long_symbol": "XLV270122P00137000",
+            "spread_width": 3.0,
+            "quantity": 1,
+            "entry_credit": 0.60,
+            "tp_order_id": "TP_BP",
+            "opened_at": "2026-12-20T10:05:00-05:00",
+            "entry_rsi": 42.0,
+            "entry_ivr": 45.0,
+            "ai_notes": "bp",
+        })
+        b.db.add_spread({
+            "symbol": "IWM",
+            "sector": "Broad_Index",
+            "expiration": exp_str,
+            "short_symbol": "IWM270122C00215000",
+            "long_symbol": "IWM270122C00218000",
+            "spread_width": 3.0,
+            "quantity": 1,
+            "entry_credit": 0.60,
+            "tp_order_id": "TP_BC",
+            "opened_at": "2026-12-20T10:10:00-05:00",
+            "entry_rsi": 58.0,
+            "entry_ivr": 48.0,
+            "ai_notes": "[BEAR_CALL] bc",
+        })
+
+        b.tradier.get_order_status.return_value = {"status": "open", "avg_fill_price": 0.0}
+        # Both positions breach 2.0x stop ($1.30 mid >= $1.20 stop)
+        quote_map = {
+            "XLV270122P00140000": {"bid": 2.10, "ask": 2.30},
+            "XLV270122P00137000": {"bid": 0.80, "ask": 1.00},
+            "IWM270122C00215000": {"bid": 2.10, "ask": 2.30},
+            "IWM270122C00218000": {"bid": 0.80, "ask": 1.00},
+        }
+        b.tradier.get_quotes.side_effect = lambda syms: {s: quote_map[s] for s in syms}
+        b._cancel_and_verify = MagicMock(return_value=("canceled", 0.0))
+        b.walk_and_close_spread = MagicMock(return_value=1.32)
+
+        # Scan 1: Bear Call (1-scan confirm) MUST close immediately; Bull Put (2-scan confirm) stays open at breach 1/2
+        b.manage_exits()
+        self.assertEqual(b.walk_and_close_spread.call_count, 1)
+        closed_pos_scan1 = b.walk_and_close_spread.call_args[0][0]
+        self.assertEqual(closed_pos_scan1["symbol"], "IWM")
+        remaining = b.db.get_active_spreads()
+        self.assertEqual([p["symbol"] for p in remaining], ["XLV"])
+        self.assertEqual(b.stop_breach_counts.get("XLV"), 1)
+
+        # Scan 2: Bull Put hits 2/2 confirmation and closes
+        b.manage_exits()
+        self.assertEqual(b.walk_and_close_spread.call_count, 2)
+        closed_pos_scan2 = b.walk_and_close_spread.call_args[0][0]
+        self.assertEqual(closed_pos_scan2["symbol"], "XLV")
+        self.assertEqual(b.db.get_active_spreads(), [])
 
 
 if __name__ == "__main__":

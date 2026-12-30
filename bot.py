@@ -91,6 +91,8 @@ def validate_environment_guardrails():
         )
     log.info(
         f"Environment guardrails OK: TRADIER_ENV={env}, IS_SANDBOX={config.IS_SANDBOX}, "
+        f"MAX_RISK_PER_TRADE=${config.MAX_RISK_PER_TRADE:.2f}, "
+        f"ENABLE_LIVE_BEAR_CALLS={getattr(config, 'ENABLE_LIVE_BEAR_CALLS', False)}, "
         f"MAX_SPREAD_BID_ASK=${config.MAX_SPREAD_BID_ASK:.2f}, "
         f"MAX_SLIPPAGE_FROM_MID=${config.MAX_SLIPPAGE_FROM_MID:.2f}"
     )
@@ -101,6 +103,31 @@ def parse_occ_strike(option_symbol: str) -> float | None:
     if option_symbol and len(option_symbol) >= 9 and option_symbol[-8:].isdigit():
         return round(int(option_symbol[-8:]) / 1000.0, 2)
     return None
+
+
+def parse_occ_option_type(option_symbol: str) -> str:
+    """Extract 'call' or 'put' from standard OCC option symbol (e.g. ...C00105000 -> 'call')."""
+    if option_symbol and len(option_symbol) >= 9 and option_symbol[-8:].isdigit():
+        flag = option_symbol[-9].upper()
+        if flag == "C":
+            return "call"
+        if flag == "P":
+            return "put"
+    sym_up = (option_symbol or "").upper()
+    if "CALL" in sym_up or "_C" in sym_up:
+        return "call"
+    return "put"
+
+
+def _extract_candidate_legs(candidate: dict) -> tuple[str, dict, dict]:
+    """Return (strategy, short_leg_dict, long_leg_dict) for either Bull Put or Bear Call candidates."""
+    if candidate.get("strategy") == "BEAR_CALL" or "short_call" in candidate:
+        short_leg = candidate.get("short_leg") or candidate["short_call"]
+        long_leg = candidate.get("long_leg") or candidate["long_call"]
+        return "BEAR_CALL", short_leg, long_leg
+    short_leg = candidate.get("short_leg") or candidate["short_put"]
+    long_leg = candidate.get("long_leg") or candidate["long_put"]
+    return "BULL_PUT", short_leg, long_leg
 
 
 # ==============================================================================
@@ -204,6 +231,7 @@ class StateDB:
                 short_symbol TEXT,
                 long_symbol TEXT,
                 spread_width REAL,
+                spread_type TEXT DEFAULT 'BULL_PUT',
                 quantity INTEGER,
                 entry_credit REAL,
                 tp_order_id TEXT,
@@ -217,6 +245,8 @@ class StateDB:
         as_cols = {row[1] for row in cur.fetchall()}
         if "spread_width" not in as_cols:
             cur.execute("ALTER TABLE active_spreads ADD COLUMN spread_width REAL")
+        if "spread_type" not in as_cols:
+            cur.execute("ALTER TABLE active_spreads ADD COLUMN spread_type TEXT DEFAULT 'BULL_PUT'")
         self.conn.commit()
 
     def _init_journal(self):
@@ -400,14 +430,18 @@ class StateDB:
         return [dict(zip(cols, row)) for row in cur.fetchall()]
 
     def add_spread(self, data: dict):
+        row = dict(data)
+        if not row.get("spread_type"):
+            opt_type = parse_occ_option_type(row.get("short_symbol", ""))
+            row["spread_type"] = "BEAR_CALL" if opt_type == "call" else "BULL_PUT"
         cur = self.conn.cursor()
         cur.execute("""
             INSERT OR REPLACE INTO active_spreads
-            (symbol, sector, expiration, short_symbol, long_symbol, spread_width, quantity,
+            (symbol, sector, expiration, short_symbol, long_symbol, spread_width, spread_type, quantity,
              entry_credit, tp_order_id, opened_at, entry_rsi, entry_ivr, ai_notes)
-            VALUES (:symbol, :sector, :expiration, :short_symbol, :long_symbol, :spread_width, :quantity,
+            VALUES (:symbol, :sector, :expiration, :short_symbol, :long_symbol, :spread_width, :spread_type, :quantity,
                     :entry_credit, :tp_order_id, :opened_at, :entry_rsi, :entry_ivr, :ai_notes)
-        """, data)
+        """, row)
         self.conn.commit()
 
     def remove_spread(self, symbol: str):
@@ -817,7 +851,7 @@ class GeminiRiskAnalyst:
                 summary=fail_summary,
             )
 
-    def should_veto_news(self, symbol: str, sector: str) -> tuple[bool, str]:
+    def should_veto_news(self, symbol: str, sector: str, strategy: str = "BULL_PUT") -> tuple[bool, str]:
         # Tier 1: Shared Macro & Sector Report Check
         digest = self.get_macro_risk_digest()
         if digest.systemic_halt:
@@ -850,11 +884,18 @@ class GeminiRiskAnalyst:
 
         now_et_str = datetime.now(ET).strftime("%Y-%m-%d %H:%M %Z")
         today_str = today_et().isoformat()
+        is_bear_call = (strategy == "BEAR_CALL")
+        spread_desc = (
+            f"30-45 DTE Bear Call Credit Spread on {symbol} (Sector Bucket: {sector}, Search Theme: '{query_term}') "
+            f"after an overbought bounce in a primary downtrend (Spot < 200-day SMA)"
+            if is_bear_call
+            else f"30-45 DTE Bull Put Credit Spread on {symbol} (Sector Bucket: {sector}, Search Theme: '{query_term}') "
+                 f"after a pullback in a primary uptrend (Spot > 200-day SMA)"
+        )
         prompt = (
             f"Current Date/Time (U.S. Eastern): {today_str} ({now_et_str})\n\n"
             f"You are an institutional ETF & sector shock filter for an automated options bot considering selling a "
-            f"30-45 DTE Bull Put Credit Spread on {symbol} (Sector Bucket: {sector}, Search Theme: '{query_term}') "
-            f"after a pullback in a primary uptrend (Spot > 200-day SMA).\n\n"
+            f"{spread_desc}.\n\n"
             f"Review these recent '{query_term}' headlines:\n" + "\n".join(headlines) + "\n\n"
             f"Because {symbol} is a diversified ETF rather than a single company, do NOT veto for isolated "
             f"single-stock earnings, individual executive changes, routine sector rotation, valuation chatter, "
@@ -881,33 +922,57 @@ class GeminiRiskAnalyst:
             return True, f"Fail-closed due to Gemini API error: {e}"
 
     def review_trade_setup(self, candidate: dict, spot: float, sma_200: float, rsi: float) -> tuple[bool, str]:
-        short_strike = safe_float(candidate["short_put"]["strike"])
+        strategy, short_leg, long_leg = _extract_candidate_legs(candidate)
+        is_bear_call = (strategy == "BEAR_CALL")
+        short_strike = safe_float(short_leg["strike"])
         cached_reason = self.db.get_cached_setup_rejection(candidate["symbol"], short_strike)
         if cached_reason is not None:
             return False, f"(cached) {cached_reason}"
 
-        long_strike = safe_float(candidate["long_put"]["strike"])
-        actual_width = safe_float(candidate.get("spread_width"), round(short_strike - long_strike, 2))
-        cushion_pct = ((spot - short_strike) / spot) * 100.0
+        long_strike = safe_float(long_leg["strike"])
+        actual_width = safe_float(candidate.get("spread_width"), round(abs(short_strike - long_strike), 2))
+        cushion_pct = (
+            ((short_strike - spot) / spot) * 100.0
+            if is_bear_call
+            else ((spot - short_strike) / spot) * 100.0
+        )
         max_loss = (actual_width - candidate["mid_credit"]) * 100.0
         ror = (candidate["mid_credit"] * 100.0) / max_loss if max_loss > 0 else 0.0
         min_credit_pct = config.MIN_CREDIT_PCT_OF_WIDTH
         min_ror = min_credit_pct / (1.0 - min_credit_pct) if min_credit_pct < 1.0 else 0.0
+        short_delta = (short_leg.get("greeks") or {}).get("delta")
 
-        prompt = (
-            f"Review this proposed 30-45 DTE Bull Put Credit Spread on {candidate['symbol']}:\n"
-            f"- Current Stock Price: ${spot:.2f} (200-day SMA: ${sma_200:.2f})\n"
-            f"- 14-day RSI: {rsi:.1f} | ATM IV Percentile: {candidate['ivr']:.1f}\n"
-            f"- Short Put Strike: ${short_strike:.2f} (Delta: {candidate['short_put']['greeks'].get('delta')})\n"
-            f"- Long Put Strike: ${long_strike:.2f} (Spread Width: ${actual_width:.2f}) | Expiration: {candidate['expiration']}\n"
-            f"- Downside Cushion to Short Strike: {cushion_pct:.1f}%\n"
-            f"- Est. Credit: ${candidate['mid_credit']:.2f} ($100x) | Max Risk: ${max_loss:.0f} | Return on Risk: {ror:.1%}\n\n"
-            f"Approve (true) if the downside cushion is appropriate for the ETF's implied volatility and ~-0.25 delta "
-            f"(note: low-IV ETFs such as TLT, IEF, XLF, XLV, XLP, XLU naturally have ~2%-4% cushion at -0.25 delta), "
-            f"IV percentile (>= {config.MIN_IV_RANK:.0f}), and credit/risk profile "
-            f"(>= {min_credit_pct:.0%} of width / >= {min_ror:.1%} return on risk) represent "
-            f"a sound mean-reversion credit spread. Reject (false) only if the strike structure is clearly mispriced or risk/reward is skewed."
-        )
+        if is_bear_call:
+            prompt = (
+                f"Review this proposed 30-45 DTE Bear Call Credit Spread on {candidate['symbol']}:\n"
+                f"- Current Stock Price: ${spot:.2f} (200-day SMA: ${sma_200:.2f})\n"
+                f"- 14-day RSI: {rsi:.1f} | ATM IV Percentile: {candidate['ivr']:.1f}\n"
+                f"- Short Call Strike: ${short_strike:.2f} (Delta: {short_delta})\n"
+                f"- Long Call Strike: ${long_strike:.2f} (Spread Width: ${actual_width:.2f}) | Expiration: {candidate['expiration']}\n"
+                f"- Upside Cushion to Short Strike: {cushion_pct:.1f}%\n"
+                f"- Est. Credit: ${candidate['mid_credit']:.2f} ($100x) | Max Risk: ${max_loss:.0f} | Return on Risk: {ror:.1%}\n\n"
+                f"Approve (true) if the upside cushion is appropriate for the ETF's implied volatility and ~+0.25 delta "
+                f"(note: low-IV ETFs such as TLT, IEF, XLF, XLV, XLP, HYG naturally have ~2%-4% cushion at +0.25 delta), "
+                f"IV percentile (>= {config.MIN_IV_RANK:.0f}), and credit/risk profile "
+                f"(>= {min_credit_pct:.0%} of width / >= {min_ror:.1%} return on risk) represent "
+                f"a sound mean-reversion credit spread in a downtrend below the 200-day SMA. "
+                f"Reject (false) only if the strike structure is clearly mispriced or risk/reward is skewed."
+            )
+        else:
+            prompt = (
+                f"Review this proposed 30-45 DTE Bull Put Credit Spread on {candidate['symbol']}:\n"
+                f"- Current Stock Price: ${spot:.2f} (200-day SMA: ${sma_200:.2f})\n"
+                f"- 14-day RSI: {rsi:.1f} | ATM IV Percentile: {candidate['ivr']:.1f}\n"
+                f"- Short Put Strike: ${short_strike:.2f} (Delta: {short_delta})\n"
+                f"- Long Put Strike: ${long_strike:.2f} (Spread Width: ${actual_width:.2f}) | Expiration: {candidate['expiration']}\n"
+                f"- Downside Cushion to Short Strike: {cushion_pct:.1f}%\n"
+                f"- Est. Credit: ${candidate['mid_credit']:.2f} ($100x) | Max Risk: ${max_loss:.0f} | Return on Risk: {ror:.1%}\n\n"
+                f"Approve (true) if the downside cushion is appropriate for the ETF's implied volatility and ~-0.25 delta "
+                f"(note: low-IV ETFs such as TLT, IEF, XLF, XLV, XLP, XLU naturally have ~2%-4% cushion at -0.25 delta), "
+                f"IV percentile (>= {config.MIN_IV_RANK:.0f}), and credit/risk profile "
+                f"(>= {min_credit_pct:.0%} of width / >= {min_ror:.1%} return on risk) represent "
+                f"a sound mean-reversion credit spread. Reject (false) only if the strike structure is clearly mispriced or risk/reward is skewed."
+            )
         try:
             resp = self.gemini.models.generate_content(
                 model=self.model,
@@ -1167,12 +1232,15 @@ class BullPutBot:
                             f"(width=${actual_width:.2f}, mid=${mid_credit:.2f}, ba=${spread_ba_width:.2f}, IVR={ivr:.1f})"
                         )
                         return {
+                            "strategy": "BULL_PUT",
                             "symbol": symbol,
                             "expiration": target_exp,
                             "short_put": short_put,
                             "long_put": long_put,
                             "spread_width": actual_width,
                             "mid_credit": mid_credit,
+                            "spread_ba_width": spread_ba_width,
+                            "max_loss": max_loss,
                             "ivr": ivr
                         }
 
@@ -1288,6 +1356,7 @@ class BullPutBot:
                         and max_loss <= config.MAX_RISK_PER_TRADE
                     ):
                         return {
+                            "strategy": "BEAR_CALL",
                             "symbol": symbol,
                             "expiration": target_exp,
                             "short_call": short_call,
@@ -1408,9 +1477,11 @@ class BullPutBot:
 
     def walk_and_fill_spread(self, candidate: dict) -> float | None:
         sym = candidate["symbol"]
+        strategy, short_leg, long_leg = _extract_candidate_legs(candidate)
+        is_bear_call = (strategy == "BEAR_CALL")
         actual_width = safe_float(
             candidate.get("spread_width"),
-            round(safe_float(candidate["short_put"]["strike"]) - safe_float(candidate["long_put"]["strike"]), 2),
+            round(abs(safe_float(short_leg["strike"]) - safe_float(long_leg["strike"])), 2),
         )
         min_credit_floor = max(
             round(actual_width * config.MIN_CREDIT_PCT_OF_WIDTH, 2),
@@ -1424,25 +1495,30 @@ class BullPutBot:
             log.info(f"{sym}: Tick-rounded credit ${start_price:.2f} below minimum ${min_acceptable:.2f}; skipping.")
             return None
 
+        order_kwargs = {
+            "underlying": sym,
+            "order_type": "credit",
+            "duration": "day",
+            "limit_price": start_price,
+            "leg0_symbol": short_leg["symbol"],
+            "leg0_side": "sell_to_open",
+            "leg1_symbol": long_leg["symbol"],
+            "leg1_side": "buy_to_open",
+            "quantity": 1,
+        }
+        if is_bear_call:
+            order_kwargs["tag"] = "bearcallbot"
+
         try:
-            order_id = self.tradier.place_multileg_order(
-                underlying=sym,
-                order_type="credit",
-                duration="day",
-                limit_price=start_price,
-                leg0_symbol=candidate["short_put"]["symbol"],
-                leg0_side="sell_to_open",
-                leg1_symbol=candidate["long_put"]["symbol"],
-                leg1_side="buy_to_open",
-                quantity=1
-            )
+            order_id = self.tradier.place_multileg_order(**order_kwargs)
         except Exception as e:
             log.error(f"{sym}: Entry order submission failed: {e}")
             return None
         if not order_id:
             return None
 
-        log.info(f"{sym}: Submitted Bull Put Spread order {order_id} @ ${start_price:.2f} credit")
+        spread_label = "Bear Call Spread" if is_bear_call else "Bull Put Spread"
+        log.info(f"{sym}: Submitted {spread_label} order {order_id} @ ${start_price:.2f} credit")
         return self._walk_limit_order(sym, order_id, "credit", start_price, min_acceptable, direction=-1)
 
     def place_take_profit(self, sym: str, short_symbol: str, long_symbol: str,
@@ -1479,8 +1555,8 @@ class BullPutBot:
         if actual_width <= 0:
             s_strike = parse_occ_strike(pos.get("short_symbol", ""))
             l_strike = parse_occ_strike(pos.get("long_symbol", ""))
-            if s_strike is not None and l_strike is not None and s_strike > l_strike:
-                actual_width = round(s_strike - l_strike, 2)
+            if s_strike is not None and l_strike is not None and s_strike != l_strike:
+                actual_width = round(abs(s_strike - l_strike), 2)
             else:
                 actual_width = config.SPREAD_WIDTH_MAX
         worst_ref = max(close_mid, close_ask) if close_ask is not None else close_mid
@@ -1511,16 +1587,25 @@ class BullPutBot:
     # --------------------------------------------------------------------------
     # Position management
     # --------------------------------------------------------------------------
+    @staticmethod
+    def _is_bear_call_position(pos: dict) -> bool:
+        if pos.get("spread_type") == "BEAR_CALL":
+            return True
+        if pos.get("spread_type") == "BULL_PUT" and parse_occ_option_type(pos.get("short_symbol", "")) != "call":
+            return False
+        return parse_occ_option_type(pos.get("short_symbol", "")) == "call"
+
     def _record_take_profit(self, pos: dict, tp_id: str, fill: float):
         sym = pos["symbol"]
         exit_debit = fill or pos["entry_credit"] * (1.0 - config.TAKE_PROFIT_PCT)
         pnl = (pos["entry_credit"] - exit_debit) * 100.0 * pos["quantity"]
-        log.info(f"{sym}: 50% Take-Profit GTC order {tp_id} FILLED! Realized P&L: +${pnl:.2f}")
+        spread_tag = "Bear Call" if self._is_bear_call_position(pos) else "Bull Put"
+        log.info(f"{sym}: 50% Take-Profit GTC order {tp_id} FILLED ({spread_tag})! Realized P&L: +${pnl:.2f}")
         self.db.log_journal(
             "TAKE_PROFIT", sym, pos["sector"], pos["expiration"],
             pos["short_symbol"], pos["long_symbol"], pos.get("entry_rsi") or 0.0,
             pos.get("entry_ivr") or 0.0, pos["entry_credit"], exit_debit, pnl,
-            f"GTC order {tp_id} filled"
+            f"[{spread_tag}] GTC order {tp_id} filled"
         )
         self.db.remove_spread(sym)
         self.stop_breach_counts.pop(sym, None)
@@ -1562,6 +1647,14 @@ class BullPutBot:
                 )
                 continue
 
+            is_bear_call = self._is_bear_call_position(pos)
+            spread_tag = "Bear Call" if is_bear_call else "Bull Put"
+            confirm_scans_req = (
+                int(getattr(config, "BEAR_CALL_STOP_LOSS_CONFIRM_SCANS", 1))
+                if is_bear_call
+                else int(config.STOP_LOSS_CONFIRM_SCANS)
+            )
+
             close_ask = s_ask - l_bid
             close_bid = s_bid - l_ask
             close_mid = round((close_ask + close_bid) / 2.0, 2)
@@ -1572,18 +1665,18 @@ class BullPutBot:
             if close_mid >= stop_trigger:
                 breaches = self.stop_breach_counts.get(sym, 0) + 1
                 self.stop_breach_counts[sym] = breaches
-                if breaches >= config.STOP_LOSS_CONFIRM_SCANS:
+                if breaches >= confirm_scans_req:
                     stop_confirmed = True
                 else:
                     log.warning(
-                        f"{sym}: Stop-loss breach {breaches}/{config.STOP_LOSS_CONFIRM_SCANS} "
+                        f"{sym} ({spread_tag}): Stop-loss breach {breaches}/{confirm_scans_req} "
                         f"(mid=${close_mid:.2f}, ask=${close_ask:.2f}, stop=${stop_trigger:.2f}); "
                         f"awaiting next scan confirmation."
                     )
             else:
                 if self.stop_breach_counts.get(sym, 0) > 0:
                     log.info(
-                        f"{sym}: Spread mid-price recovered (${close_mid:.2f} < stop ${stop_trigger:.2f}); "
+                        f"{sym} ({spread_tag}): Spread mid-price recovered (${close_mid:.2f} < stop ${stop_trigger:.2f}); "
                         f"resetting stop-loss breach counter."
                     )
                 self.stop_breach_counts.pop(sym, None)
@@ -1601,7 +1694,7 @@ class BullPutBot:
 
             event_type = "STOP_LOSS" if stop_confirmed else "TIME_STOP"
             reason = (
-                f"{event_type} (mid=${close_mid:.2f}, ask=${close_ask:.2f}, "
+                f"[{spread_tag}] {event_type} (mid=${close_mid:.2f}, ask=${close_ask:.2f}, "
                 f"stop=${stop_trigger:.2f}, DTE={dte_remaining})"
             )
             log.warning(f"{sym}: Triggering {reason}. Canceling GTC TP {tp_id or '(none)'} and closing spread...")
@@ -1672,19 +1765,82 @@ class BullPutBot:
             "risk_high",
             "shadow_signals",
         ]
-        extra_keys = ["rally_breaker", "no_chain", "no_width"]
+        extra_keys = ["live_candidates", "rally_breaker", "no_chain", "no_width", "active_or_cap"]
         parts = [f"{k}={funnel.get(k, 0)}" for k in core_keys]
         for k in extra_keys:
             if funnel.get(k, 0) > 0:
                 parts.append(f"{k}={funnel[k]}")
         return ", ".join(parts)
 
-    def _run_bear_call_shadow_scan(self, downtrend_candidates: list[tuple], quotes: dict) -> dict[str, int]:
-        """Strictly log-only Bear Call Credit Spread evaluator for ETFs below SMA200.
+    def _record_shadow_bear_call(
+        self,
+        cand: dict,
+        sector: str,
+        spot: float,
+        sma_200: float,
+        rsi: float,
+        shadow_funnel: dict[str, int] | None = None,
+        note_prefix: str = "SHADOW_ONLY",
+    ):
+        """Logs a deduplicated fallback SHADOW_BEAR_CALL entry without placing orders or consuming AI quota."""
+        if shadow_funnel is not None:
+            shadow_funnel["shadow_signals"] = shadow_funnel.get("shadow_signals", 0) + 1
 
-        NEVER places orders, NEVER modifies active_spreads, and NEVER consumes AI/news API quota.
-        """
-        shadow_funnel: dict[str, int] = {
+        today_str = today_et().strftime("%Y-%m-%d")
+        if not hasattr(self, "shadow_logged_today"):
+            self.shadow_logged_today = set()
+        self.shadow_logged_today = {k for k in self.shadow_logged_today if k[0] == today_str}
+
+        sym = cand["symbol"]
+        short_strike = safe_float(cand["short_call"]["strike"])
+        long_strike = safe_float(cand["long_call"]["strike"])
+        short_delta = safe_float((cand["short_call"].get("greeks") or {}).get("delta"))
+        spread_ba = safe_float(cand.get("spread_ba_width"), 0.0)
+        max_loss = safe_float(
+            cand.get("max_loss"),
+            round((safe_float(cand["spread_width"]) - safe_float(cand["mid_credit"])) * 100.0, 2),
+        )
+        dedupe_key = (today_str, sym, short_strike)
+        if dedupe_key not in self.shadow_logged_today:
+            self.shadow_logged_today.add(dedupe_key)
+            note = (
+                f"{note_prefix} | width=${cand['spread_width']:.2f}, ba=${spread_ba:.2f}, "
+                f"max_loss=${max_loss:.0f}, delta={short_delta:.2f}, "
+                f"Spot=${spot:.2f} < SMA200 ${sma_200:.2f}"
+            )
+            log.info(
+                f"[SHADOW BEAR CALL] {sym} ({sector}): {cand['expiration']} "
+                f"${short_strike:.2f}/${long_strike:.2f}C "
+                f"(width=${cand['spread_width']:.2f}, mid=${cand['mid_credit']:.2f}, "
+                f"ba=${spread_ba:.2f}, max_loss=${max_loss:.0f}, "
+                f"delta={short_delta:.2f}, RSI={rsi:.1f}, IVR={cand['ivr']:.1f})"
+            )
+            self.db.log_journal(
+                "SHADOW_BEAR_CALL",
+                sym,
+                sector,
+                cand["expiration"],
+                cand["short_call"]["symbol"],
+                cand["long_call"]["symbol"],
+                rsi,
+                cand["ivr"],
+                cand["mid_credit"],
+                0.0,
+                0.0,
+                note,
+            )
+
+    def _evaluate_bear_call_candidates(
+        self,
+        downtrend_candidates: list[tuple],
+        quotes: dict,
+        can_open_live: bool,
+        active_symbols: set[str],
+        active_sectors: set[str],
+        active_corr_counts: dict[str, int],
+    ) -> tuple[dict[str, int], list[tuple]]:
+        """Evaluates downtrending ETFs for live Bear Call execution (when eligible) or shadow fallback logging."""
+        bear_funnel: dict[str, int] = {
             "downtrend_eligible": len(downtrend_candidates),
             "near_sma200": 0,
             "rising_sma200": 0,
@@ -1697,86 +1853,108 @@ class BullPutBot:
             "credit_low": 0,
             "risk_high": 0,
             "rally_breaker": 0,
+            "live_candidates": 0,
+            "active_or_cap": 0,
             "shadow_signals": 0,
         }
+        live_bear_qualified: list[tuple] = []
         if not downtrend_candidates:
-            return shadow_funnel
+            return bear_funnel, live_bear_qualified
 
         if self.bear_rally_circuit_breaker_tripped(quotes=quotes):
-            shadow_funnel["rally_breaker"] = 1
-            return shadow_funnel
+            bear_funnel["rally_breaker"] = 1
+            return bear_funnel, live_bear_qualified
 
-        today_str = today_et().strftime("%Y-%m-%d")
-        if not hasattr(self, "shadow_logged_today"):
-            self.shadow_logged_today = set()
-        # Evict prior-day dedupe keys
-        self.shadow_logged_today = {k for k in self.shadow_logged_today if k[0] == today_str}
+        live_bear_enabled = bool(getattr(config, "ENABLE_LIVE_BEAR_CALLS", False))
+        shadow_enabled = bool(getattr(config, "BEAR_CALL_SHADOW_ENABLED", False))
+        allowed_bear_syms = set(getattr(config, "BEAR_CALL_ALLOWED_SYMBOLS", ()))
 
-        for sym, sector, spot, sma_200, sma_200_prev, atr14, rsi, df in downtrend_candidates:
+        for item in downtrend_candidates:
+            if len(item) == 9:
+                sym, sector, corr_group, spot, sma_200, sma_200_prev, atr14, rsi, df = item
+            else:
+                sym, sector, spot, sma_200, sma_200_prev, atr14, rsi, df = item
+                corr_group = config.CORRELATION_GROUPS.get(sym, sector)
+
             max_spot = sma_200 - (config.SMA200_ATR_BUFFER_MULT * atr14)
             if spot > max_spot:
-                shadow_funnel["near_sma200"] += 1
+                bear_funnel["near_sma200"] += 1
                 continue
 
             if sma_200_prev is not None and sma_200 > sma_200_prev:
-                shadow_funnel["rising_sma200"] += 1
+                bear_funnel["rising_sma200"] += 1
                 continue
 
             if rsi < config.BEAR_CALL_RSI_OVERBOUGHT:
-                shadow_funnel["rsi_low"] += 1
+                bear_funnel["rsi_low"] += 1
                 continue
 
-            cand = self.select_bear_call_spread(sym, spot, df, funnel=shadow_funnel)
+            symbol_whitelisted = live_bear_enabled and (sym in allowed_bear_syms)
+            slot_available = (
+                can_open_live
+                and (sym not in active_symbols)
+                and (sector not in active_sectors)
+                and (active_corr_counts.get(corr_group, 0) < config.MAX_OPEN_PER_CORRELATION_GROUP)
+            )
+
+            if not (symbol_whitelisted and slot_available) and not shadow_enabled:
+                if symbol_whitelisted and not slot_available:
+                    bear_funnel["active_or_cap"] += 1
+                continue
+
+            cand = self.select_bear_call_spread(sym, spot, df, funnel=bear_funnel)
             if not cand:
                 continue
 
-            shadow_funnel["shadow_signals"] += 1
-            short_strike = safe_float(cand["short_call"]["strike"])
-            long_strike = safe_float(cand["long_call"]["strike"])
-            short_delta = safe_float(cand["short_call"]["greeks"].get("delta"))
-            dedupe_key = (today_str, sym, short_strike)
-            if dedupe_key not in self.shadow_logged_today:
-                self.shadow_logged_today.add(dedupe_key)
-                note = (
-                    f"SHADOW_ONLY | width=${cand['spread_width']:.2f}, ba=${cand['spread_ba_width']:.2f}, "
-                    f"max_loss=${cand['max_loss']:.0f}, delta={short_delta:.2f}, "
-                    f"Spot=${spot:.2f} < SMA200 ${sma_200:.2f}"
-                )
+            if symbol_whitelisted and slot_available:
+                bear_funnel["live_candidates"] += 1
+                excursion = rsi - config.BEAR_CALL_RSI_OVERBOUGHT
                 log.info(
-                    f"[SHADOW BEAR CALL] {sym} ({sector}): {cand['expiration']} "
-                    f"${short_strike:.2f}/${long_strike:.2f}C "
-                    f"(width=${cand['spread_width']:.2f}, mid=${cand['mid_credit']:.2f}, "
-                    f"ba=${cand['spread_ba_width']:.2f}, max_loss=${cand['max_loss']:.0f}, "
-                    f"delta={short_delta:.2f}, RSI={rsi:.1f}, IVR={cand['ivr']:.1f})"
+                    f"{sym} ({sector}): Overbought downtrend Bear Call signal! Spot=${spot:.2f} "
+                    f"(<= SMA200-ATR ${max_spot:.2f}, SMA200=${sma_200:.2f}), RSI={rsi:.1f}"
                 )
-                self.db.log_journal(
-                    "SHADOW_BEAR_CALL",
-                    sym,
-                    sector,
-                    cand["expiration"],
-                    cand["short_call"]["symbol"],
-                    cand["long_call"]["symbol"],
-                    rsi,
-                    cand["ivr"],
-                    cand["mid_credit"],
-                    0.0,
-                    0.0,
-                    note,
+                live_bear_qualified.append(
+                    (-excursion, -cand["ivr"], sym, sector, corr_group, spot, sma_200, rsi, cand)
                 )
+            elif shadow_enabled:
+                if not live_bear_enabled:
+                    prefix = "SHADOW_ONLY"
+                elif sym not in allowed_bear_syms:
+                    prefix = "SHADOW_NOT_WHITELISTED"
+                else:
+                    prefix = "SHADOW_CAP_FALLBACK"
+                self._record_shadow_bear_call(cand, sector, spot, sma_200, rsi, bear_funnel, note_prefix=prefix)
 
-        return shadow_funnel
+        return bear_funnel, live_bear_qualified
+
+    def _run_bear_call_shadow_scan(self, downtrend_candidates: list[tuple], quotes: dict) -> dict[str, int]:
+        """Backward-compatible strictly log-only Bear Call shadow helper."""
+        funnel, _ = self._evaluate_bear_call_candidates(
+            downtrend_candidates=downtrend_candidates,
+            quotes=quotes,
+            can_open_live=False,
+            active_symbols=set(),
+            active_sectors=set(),
+            active_corr_counts={},
+        )
+        return funnel
 
     def scan_for_entries(self):
         self.scan_count += 1
         active = self.db.get_active_spreads()
-        if len(active) >= config.MAX_OPEN_POSITIONS:
-            return
-
         entries_today = self.db.count_entries_today()
-        if entries_today >= config.MAX_NEW_ENTRIES_PER_DAY:
+        can_open_live = (
+            len(active) < config.MAX_OPEN_POSITIONS
+            and entries_today < config.MAX_NEW_ENTRIES_PER_DAY
+        )
+        live_bear_enabled = bool(getattr(config, "ENABLE_LIVE_BEAR_CALLS", False))
+        shadow_bear_enabled = bool(getattr(config, "BEAR_CALL_SHADOW_ENABLED", False))
+
+        if not can_open_live and not shadow_bear_enabled:
             return
 
-        if self.market_circuit_breaker_tripped():
+        bull_breaker_tripped = self.market_circuit_breaker_tripped() if can_open_live else True
+        if bull_breaker_tripped and not (live_bear_enabled or shadow_bear_enabled):
             return
 
         active_symbols = {p["symbol"] for p in active}
@@ -1786,7 +1964,8 @@ class BullPutBot:
             grp = config.CORRELATION_GROUPS.get(p["symbol"], p["sector"])
             active_corr_counts[grp] = active_corr_counts.get(grp, 0) + 1
 
-        quotes = self.tradier.get_quotes(config.ALL_TICKERS)
+        quote_symbols = list(dict.fromkeys(list(config.ALL_TICKERS) + ["SPY", "QQQ"]))
+        quotes = self.tradier.get_quotes(quote_symbols)
         lowest_rsi_list = []
         qualified_candidates = []
         downtrend_candidates = []
@@ -1812,18 +1991,19 @@ class BullPutBot:
 
         # Stage 1: Evaluate all technical & option-chain candidates before ranking
         for sym in config.ALL_TICKERS:
-            sector = config.TICKER_TO_SECTOR[sym]
+            sector = config.TICKER_TO_SECTOR.get(sym, "Unclassified")
             corr_group = config.CORRELATION_GROUPS.get(sym, sector)
-            if sym in active_symbols or sector in active_sectors:
-                funnel["active_or_cap"] += 1
-                continue
-            if active_corr_counts.get(corr_group, 0) >= config.MAX_OPEN_PER_CORRELATION_GROUP:
-                funnel["active_or_cap"] += 1
-                log.info(
-                    f"{sym} ({sector}): Skipping — Correlation group '{corr_group}' already at cap "
-                    f"({active_corr_counts[corr_group]}/{config.MAX_OPEN_PER_CORRELATION_GROUP})."
-                )
-                continue
+            if can_open_live:
+                if sym in active_symbols or sector in active_sectors:
+                    funnel["active_or_cap"] += 1
+                    continue
+                if active_corr_counts.get(corr_group, 0) >= config.MAX_OPEN_PER_CORRELATION_GROUP:
+                    funnel["active_or_cap"] += 1
+                    log.info(
+                        f"{sym} ({sector}): Skipping — Correlation group '{corr_group}' already at cap "
+                        f"({active_corr_counts[corr_group]}/{config.MAX_OPEN_PER_CORRELATION_GROUP})."
+                    )
+                    continue
 
             q = quotes.get(sym, {})
             spot = safe_float(q.get("last"), 0.0)
@@ -1851,8 +2031,11 @@ class BullPutBot:
             # Check primary trend regime gates first so funnel attribution reflects structural regime clearly
             if spot < sma_200:
                 funnel["below_sma200"] += 1
-                if getattr(config, "BEAR_CALL_SHADOW_ENABLED", False):
-                    downtrend_candidates.append((sym, sector, spot, sma_200, sma_200_prev, atr14, rsi, df))
+                if live_bear_enabled or shadow_bear_enabled:
+                    downtrend_candidates.append((sym, sector, corr_group, spot, sma_200, sma_200_prev, atr14, rsi, df))
+                continue
+
+            if not can_open_live or bull_breaker_tripped:
                 continue
 
             min_spot = sma_200 + (config.SMA200_ATR_BUFFER_MULT * atr14)
@@ -1887,30 +2070,59 @@ class BullPutBot:
             if not candidate:
                 continue
 
+            excursion = config.RSI_OVERSOLD_THRESHOLD - rsi
             qualified_candidates.append(
-                (rsi, -candidate["ivr"], sym, sector, corr_group, spot, sma_200, candidate)
+                (-excursion, -candidate["ivr"], sym, sector, corr_group, spot, sma_200, rsi, candidate)
             )
 
-        # Stage 2: Rank by lowest RSI (highest IVR tie-breaker) and execute strongest setup first
+        # Evaluate Bear Call candidates (live execution when whitelisted & enabled, else shadow fallback)
+        shadow_funnel = None
+        if (live_bear_enabled or shadow_bear_enabled) and downtrend_candidates:
+            shadow_funnel, live_bear_qualified = self._evaluate_bear_call_candidates(
+                downtrend_candidates=downtrend_candidates,
+                quotes=quotes,
+                can_open_live=can_open_live,
+                active_symbols=active_symbols,
+                active_sectors=active_sectors,
+                active_corr_counts=active_corr_counts,
+            )
+            qualified_candidates.extend(live_bear_qualified)
+
+        # Stage 2: Rank by strongest RSI excursion past threshold (highest IVR tie-breaker) and execute strongest setup
         qualified_candidates.sort(key=lambda item: (item[0], item[1]))
 
-        for rsi, _neg_ivr, sym, sector, corr_group, spot, sma_200, candidate in qualified_candidates:
-            if len(self.db.get_active_spreads()) >= config.MAX_OPEN_POSITIONS:
-                break
-            if entries_today >= config.MAX_NEW_ENTRIES_PER_DAY:
-                break
-            if sym in active_symbols or sector in active_sectors:
-                funnel["active_or_cap"] += 1
-                continue
-            if active_corr_counts.get(corr_group, 0) >= config.MAX_OPEN_PER_CORRELATION_GROUP:
-                funnel["active_or_cap"] += 1
-                log.info(
-                    f"{sym} ({sector}): Skipping — Correlation group '{corr_group}' already at cap "
-                    f"({active_corr_counts[corr_group]}/{config.MAX_OPEN_PER_CORRELATION_GROUP})."
-                )
+        for _neg_exc, _neg_ivr, sym, sector, corr_group, spot, sma_200, rsi, candidate in qualified_candidates:
+            strategy, short_leg, long_leg = _extract_candidate_legs(candidate)
+            is_bear_call = (strategy == "BEAR_CALL")
+
+            at_pos_cap = len(self.db.get_active_spreads()) >= config.MAX_OPEN_POSITIONS
+            at_day_cap = entries_today >= config.MAX_NEW_ENTRIES_PER_DAY
+            at_grp_cap = (
+                sym in active_symbols
+                or sector in active_sectors
+                or active_corr_counts.get(corr_group, 0) >= config.MAX_OPEN_PER_CORRELATION_GROUP
+            )
+
+            if at_pos_cap or at_day_cap or at_grp_cap:
+                if at_grp_cap and not (at_pos_cap or at_day_cap):
+                    funnel["active_or_cap"] += 1
+                    if active_corr_counts.get(corr_group, 0) >= config.MAX_OPEN_PER_CORRELATION_GROUP:
+                        log.info(
+                            f"{sym} ({sector}): Skipping — Correlation group '{corr_group}' already at cap "
+                            f"({active_corr_counts[corr_group]}/{config.MAX_OPEN_PER_CORRELATION_GROUP})."
+                        )
+                if is_bear_call and shadow_bear_enabled:
+                    fallback_note = (
+                        "SHADOW_DAILY_CAP_FALLBACK"
+                        if at_day_cap
+                        else ("SHADOW_POS_CAP_FALLBACK" if at_pos_cap else "SHADOW_GROUP_CAP_FALLBACK")
+                    )
+                    self._record_shadow_bear_call(
+                        candidate, sector, spot, sma_200, rsi, shadow_funnel, note_prefix=fallback_note
+                    )
                 continue
 
-            short_strike = safe_float(candidate["short_put"]["strike"])
+            short_strike = safe_float(short_leg["strike"])
             cached_rejection = self.db.get_cached_setup_rejection(sym, short_strike)
             if cached_rejection is not None:
                 funnel["ai_veto"] += 1
@@ -1919,7 +2131,11 @@ class BullPutBot:
                 )
                 continue
 
-            veto, news_reason = self.ai.should_veto_news(sym, sector)
+            veto, news_reason = (
+                self.ai.should_veto_news(sym, sector, strategy="BEAR_CALL")
+                if is_bear_call
+                else self.ai.should_veto_news(sym, sector)
+            )
             if veto:
                 funnel["ai_veto"] += 1
                 log.info(f"{sym}: Gemini NEWS VETO — {news_reason}")
@@ -1932,8 +2148,8 @@ class BullPutBot:
                     self.veto_logged_keys.add(veto_key)
                     self.db.log_journal(
                         "VETO_NEWS", sym, sector, candidate["expiration"],
-                        short_symbol=candidate["short_put"]["symbol"],
-                        long_symbol=candidate["long_put"]["symbol"],
+                        short_symbol=short_leg["symbol"],
+                        long_symbol=long_leg["symbol"],
                         rsi=rsi, ivr=candidate["ivr"], notes=news_reason
                     )
                 continue
@@ -1944,20 +2160,21 @@ class BullPutBot:
                 log.info(f"{sym}: Gemini SETUP REJECTED — {review_reason}")
                 self.db.log_journal(
                     "VETO_SETUP", sym, sector, candidate["expiration"],
-                    short_symbol=candidate["short_put"]["symbol"],
-                    long_symbol=candidate["long_put"]["symbol"],
+                    short_symbol=short_leg["symbol"],
+                    long_symbol=long_leg["symbol"],
                     rsi=rsi, ivr=candidate["ivr"], notes=review_reason
                 )
                 continue
 
             ai_summary = f"News: {news_reason} | Setup: {review_reason}"
-            log.info(f"{sym}: Gemini CLEARED ({ai_summary}) | Attempting fill...")
+            journal_notes = f"[BEAR_CALL] {ai_summary}" if is_bear_call else ai_summary
+            log.info(f"{sym}: Gemini CLEARED ({journal_notes}) | Attempting fill...")
             fill_credit = self.walk_and_fill_spread(candidate)
 
             if fill_credit:
                 funnel["filled"] += 1
-                short_symbol = candidate["short_put"]["symbol"]
-                long_symbol = candidate["long_put"]["symbol"]
+                short_symbol = short_leg["symbol"]
+                long_symbol = long_leg["symbol"]
                 # Persist the position BEFORE placing the TP so it can never be orphaned from state
                 self.db.add_spread({
                     "symbol": sym,
@@ -1966,17 +2183,18 @@ class BullPutBot:
                     "short_symbol": short_symbol,
                     "long_symbol": long_symbol,
                     "spread_width": candidate["spread_width"],
+                    "spread_type": strategy,
                     "quantity": 1,
                     "entry_credit": fill_credit,
                     "tp_order_id": "",
                     "opened_at": datetime.now(ET).isoformat(),
                     "entry_rsi": rsi,
                     "entry_ivr": candidate["ivr"],
-                    "ai_notes": ai_summary
+                    "ai_notes": journal_notes
                 })
                 self.db.log_journal(
                     "OPEN", sym, sector, candidate["expiration"],
-                    short_symbol, long_symbol, rsi, candidate["ivr"], fill_credit, 0.0, 0.0, ai_summary
+                    short_symbol, long_symbol, rsi, candidate["ivr"], fill_credit, 0.0, 0.0, journal_notes
                 )
                 tp_order_id = self.place_take_profit(sym, short_symbol, long_symbol, fill_credit, 1)
                 if tp_order_id:
@@ -1987,11 +2205,6 @@ class BullPutBot:
                 entries_today += 1
             else:
                 funnel["unfilled"] += 1
-
-        # Shadow-only Bear Call Credit Spread evaluation on downtrending ETFs (never places orders)
-        shadow_funnel = None
-        if getattr(config, "BEAR_CALL_SHADOW_ENABLED", False) and downtrend_candidates:
-            shadow_funnel = self._run_bear_call_shadow_scan(downtrend_candidates, quotes)
 
         # Every 5 scans (~15 mins) — or whenever candidates reached Stage 2 / shadow signals fired — log heartbeat & funnel
         if (
